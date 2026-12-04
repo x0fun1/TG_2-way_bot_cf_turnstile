@@ -1,160 +1,46 @@
-<h1 align="center">🛡️ Telegram 双向聊天机器人</h1>
+# Telegram 双向聊天机器人
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Rust-2024-orange.svg" alt="Rust Version">
-  <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <a href="https://github.com/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot/stargazers">
-    <img src="https://img.shields.io/github/stars/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot.svg?style=social&label=Star" alt="GitHub Stars">
-  </a>
-</p>
+用 Rust 实现的 Telegram 双向聊天机器人。用户在私聊里发消息，管理员在对应的话题中回复。机器人支持 Cloudflare Turnstile 新人验证，转发文本、图片、相册和其他受支持的媒体，并同步 Telegram 支持的回复、引用和编辑。
 
-> 一个使用 Rust 构建的 Telegram 双向聊天机器人，提供 Cloudflare Turnstile 新人验证、反刷屏、双向消息转发、管理员工具和可选知识库自动回复。
+## Docker Compose 部署
 
----
-
-## 📜 目录
-
-- [✨ 核心特性](#-核心特性)
-- [🚀 快速开始 (Docker 推荐)](#-快速开始-docker-推荐)
-- [🛠️ (可选) 手动部署](#️-可选-手动部署)
-- [📖 使用指南](#-使用指南)
-- [🔧 配置说明](#-配置说明)
-- [🤝 贡献指南](#-贡献指南)
-- [📄 许可证](#-许可证)
-
----
-
-## ✨ 核心特性
-
-| 特性 | 描述 |
-| :--- | :--- |
-| 💬 **话题群组管理** | 利用 Telegram Forum 功能，为每位用户创建独立对话线程，自动展示用户信息，便于消息追溯与管理。 |
-| 🔁 **双向格式同步** | 双向保留消息回复、选段引用、富文本与媒体格式，并将后续文本、说明和媒体编辑同步到对应消息。 |
-| 🛡️ **新人验证** | 新用户通过 Cloudflare Turnstile 验证，再从原 Telegram 私聊确认。 |
-| 🚦 **反刷屏** | 按用户限制每分钟消息量；首次超限会警告并丢弃消息，收到警告后再次超限会永久拉黑。 |
-| ⚡ **有界并发处理** | 基于 Tokio 的异步运行时和有界 Worker 队列，限制并行任务与消息积压。 |
-| 🖼️ **多媒体支持** | 无缝转发图片、视频、音频、文档等多种媒体格式，并完整保留 Markdown 格式。 |
-| ⚫ **黑名单管理** | 管理员可拉黑和解封用户。临时封禁用户可通过 Turnstile 申请自助解封。 |
-| 🔐 **权限控制** | 基于 Telegram ID 的多管理员权限系统，确保只有授权人员才能执行管理操作。 |
-| 🤖 **智能自动回复** | 可选的知识库 AI 自动回复功能，支持 Markdown 格式，管理员可随时查看自动回复内容。 |
-| 🌐 **网络测试工具** | 集成网络测试功能，支持通过远程服务器进行 Ping 测试和路由追踪（NextTrace），支持 ICMP 和 TCP 模式，方便进行网络诊断。 |
-| 📰 **RSS 订阅推送** | 在私聊中管理 RSS 列表、关键词和自定义页脚，并按需推送最新条目。 |
-
-新用户点击「开始验证」打开网页。Turnstile 会自动检查浏览器，需要交互时会显示复选框。网页验证通过后，点「返回 Telegram 确认」，机器人会核对发起验证的账号并转发最多 5 条暂存消息。
-
-升级时，`data` 中已通过验证的账号仍可继续聊天。旧验证按钮会失效，尚未验证的用户可以重新发送消息领取网页链接。若已确认某个通过旧验证的账号在刷屏，管理员可在对应话题回复该用户的消息并发送 `/block`，或使用用户信息卡上的封禁按钮永久封禁。
-
----
-
-## 🚀 快速开始 (Docker 推荐)
-
-使用 Docker Compose 部署。镜像运行 Rust 编译的机器人，节点上的 SQLite 数据保存在 `./data`。
-
-1. 克隆项目并进入目录：
-
-```bash
-git clone https://github.com/x0fun1/Telegram_Anti-harassment_two-way_chatbot.git tg-bot
-cd tg-bot
-```
-
-2. 复制并编辑环境变量模板：
+1. 在 Telegram 创建机器人，并取得 Bot Token。 [BotFather](https://t.me/BotFather)
+2. 在 Telegram 超级群组中启用话题，将机器人设为管理员并授予管理话题的权限。在群里发送 `/getid` 获取群组 ID，在机器人私聊中发送 `/getid` 获取个人用户 ID。
+3. 在本仓库的本地检出目录复制并编辑 [.env.example](.env.example)。
 
 ```bash
 cp .env.example .env
-nano .env
 ```
 
-<details>
-<summary>📝 .env 文件配置示例 (点击展开)</summary>
+| 环境变量 | 用途 |
+| --- | --- |
+| `BOT_TOKEN` | BotFather 发放的机器人 Token |
+| `FORUM_GROUP_ID` | 用于接收消息的话题群组 ID |
+| `ADMIN_IDS` | 管理员的 Telegram 用户 ID，多个 ID 用逗号分隔 |
 
-创建 `.env` 文件后，您可以将以下内容复制进去，并根据注释修改为您自己的配置：
+模板默认启用新人验证和临时封禁自助解封。启用任一功能时，在启动前配置下方的 [Cloudflare Turnstile](#配置-cloudflare-turnstile)。如果部署不需要网页验证，将 `VERIFICATION_ENABLED` 和 `AUTO_UNBLOCK_ENABLED` 都设为 `false`。
 
-```env
-# --- 必需配置 ---
-
-# Telegram Bot配置
-# 从 @BotFather 获取您的 Bot Token
-BOT_TOKEN=your_bot_token_here
-
-# 您的Telegram话题群组ID
-# 将机器人设为群组管理员后，在群组里发送 /getid ，机器人会自动回复群组ID
-FORUM_GROUP_ID=-1001234567890
-
-# 管理员ID（您的Telegram用户ID），多个ID用逗号分隔
-ADMIN_IDS=123456789,987654321
-
-# --- 可选配置 ---
-
-# Gemini API配置 (如果您需要使用AI自动回复)
-# 从 Google AI Studio 获取
-GEMINI_API_KEY=your_gemini_api_key_here
-GEMINI_BASE_URL=
-
-# OpenAI API配置 (可选)
-OPENAI_API_KEY=your_openai_api_key_here
-OPENAI_BASE_URL=https://api.openai.com/v1
-
-# --- 功能开关 ---
-
-# 是否启用新用户人机验证
-VERIFICATION_ENABLED=true
-
-# 是否启用黑名单用户自动解封机制
-AUTO_UNBLOCK_ENABLED=true
-
-# --- 数据库配置 ---
-# 容器内路径，通常不需要修改
-DATABASE_PATH=./data/bot.db
-
-# --- 性能配置 ---
-
-# 消息队列处理的worker数量
-MAX_WORKERS=5
-
-# 队列中消息的超时时间（秒）
-QUEUE_TIMEOUT=30
-
-# --- Cloudflare Turnstile ---
-
-# 启用新人验证或自助解封时填写，域名须与 Turnstile 控制台一致
-TURNSTILE_PUBLIC_URL=https://verify.example.com
-TURNSTILE_SITE_KEY=
-TURNSTILE_SECRET_KEY=
-
-# Telegram 验证链接的有效期（秒）
-VERIFICATION_TIMEOUT=300
-
-# --- 速率限制 ---
-# 通常不需要修改
-
-# Bot每分钟最大处理消息数（每个用户）
-MAX_MESSAGES_PER_MINUTE=30
-
-# -- Watchtower 通知钩子（默认禁用，启用需去除配置的#注释） --
-
-# Watchtower 使用 shoutrrr 作为统一通知系统（支持包括 Telegram 在内的等多种渠道）
-#WATCHTOWER_NOTIFICATIONS=shoutrrr
-
-# 填入 通知渠道 的钩子（以 Telegram 举例）
-#WATCHTOWER_NOTIFICATION_URL=telegram://token@telegram?chats=channel-1[,chat-id-1,...]
+```bash
+docker compose config --quiet
+docker compose pull
+docker compose up -d --no-build
 ```
-</details>
 
-### 配置 Cloudflare Turnstile
+Compose 使用 `x0fun1/tg-2way-bot:latest`。SQLite 数据库默认保存在 `./data/bot.db`，升级时沿用原部署目录里的 `./data`。修改 `.env` 后再次运行 `docker compose up -d --no-build`，让容器重新加载配置。需要用当前检出的 Rust 源码构建时，运行 `docker compose up -d --build`。
 
-1. 在 Cloudflare 控制台打开要接入的 Turnstile 组件。确认公网验证地址的主机名已列在组件的 **Hostname management** 中，例如 `verify.example.com`。[管理 Turnstile 组件](https://developers.cloudflare.com/turnstile/get-started/widget-management/dashboard/)
-2. 在 `docker-compose.yml` 同目录的 `.env` 中填入下列变量。Compose 会把它们作为环境变量传给机器人容器。你也可以在运行 Compose 的 shell 中设置这三个变量，shell 中的值优先于 `.env`。
-3. 将该域名的 `/verify/` 请求转发到宿主机的 `http://127.0.0.1:8080`，保留完整路径。可以使用已有的 HTTPS 反向代理或 Cloudflare Tunnel。Compose 将容器内的验证服务绑定到宿主机回环地址，由代理提供公网 HTTPS。
+镜像更新使用上面的 `pull` 和 `up` 命令，也可以用 [Watchtower 模板](watchtower/README.md) 定期拉取。
+
+## 配置 Cloudflare Turnstile
+
+在 Cloudflare 的 Turnstile 组件中添加验证页的主机名，例如 `verify.example.com`。然后在部署目录的 `.env` 填入同一个组件的配置。 [Cloudflare 组件管理](https://developers.cloudflare.com/turnstile/get-started/widget-management/dashboard/)
 
 | 环境变量 | 填写内容 |
 | --- | --- |
-| `TURNSTILE_PUBLIC_URL` | 完整公网 HTTPS 地址，例如 `https://verify.example.com`。填写域名根地址，机器人会生成 `/verify/` 链接。 |
-| `TURNSTILE_SITE_KEY` | Managed 组件的 **Site Key**，用于加载网页组件。 |
-| `TURNSTILE_SECRET_KEY` | 同一组件的 **Secret Key**，供服务端核验。请填在 `.env` 或部署环境中。 |
+| `TURNSTILE_PUBLIC_URL` | 公网 HTTPS 根地址，例如 `https://verify.example.com`。机器人会自动添加 `/verify/` 路径。 |
+| `TURNSTILE_SITE_KEY` | 组件的 Site Key，用于加载网页验证。 |
+| `TURNSTILE_SECRET_KEY` | 同一组件的 Secret Key，用于服务端核验。 |
 
-验证链接默认有效 5 分钟。启用验证期间，若配置缺失或服务暂时不可用，已验证用户可以继续聊天，新用户和申请自助解封的用户需要在服务恢复后完成验证。
-
-如果在宿主机运行 Caddy，且域名已指向宿主机，可以用以下配置提供 HTTPS。
+通过 HTTPS 反向代理或 Cloudflare Tunnel，将公网地址下的 `/verify/` 请求连同完整路径转发到机器人。Compose 默认将验证服务映射到宿主机的 `127.0.0.1:8080`。例如宿主机运行 Caddy 时，可以这样配置。
 
 ```caddyfile
 verify.example.com {
@@ -162,347 +48,59 @@ verify.example.com {
 }
 ```
 
-启动后，用一个新 Telegram 账号向机器人发送消息，并确认「开始验证」能打开公网验证页、返回 Telegram 后消息能到达管理员话题。原来使用 `MAX_VERIFICATION_ATTEMPTS` 和 `VERIFICATION_COOLDOWN` 的部署可以从 `.env` 中删除这两项，网页验证会限制同一个链接的重复提交。
+如果 Compose 中的映射为 `127.0.0.1:8082:8080`，宿主机上的代理应连接 `127.0.0.1:8082`。`TURNSTILE_LISTEN_ADDR` 对应映射右侧的容器端口，设为 `0.0.0.0:8080`。
 
-### 使用 Docker Compose 启动
+启动后，用一个新 Telegram 账号向机器人发消息。点击「开始验证」，完成网页验证后点「返回 Telegram 确认」。机器人核对发起验证的账号，再转发最多 5 条暂存消息。验证链接的默认有效期为 300 秒，可用 `VERIFICATION_TIMEOUT` 设置。
 
-在 `.env` 所在目录验证配置并启动。
+## 收发消息与管理
 
-```bash
-docker compose config --quiet
-docker compose up -d --build
-```
+通过验证的用户可以在机器人私聊中发消息。`ADMIN_IDS` 中的管理员可以在对应话题里回复，机器人会把回复转回用户私聊。私聊中可用 `/start` 查看欢迎信息、`/help` 查看帮助、`/getid` 查看用户 ID。
 
-修改 `.env` 后运行 `docker compose up -d`，让容器重新载入环境变量。升级源码时保留现有的 `./data` 挂载目录，再拉取并构建。
+| 操作 | 效果 |
+| --- | --- |
+| `/panel` | 打开管理面板，管理用户、黑名单和可选功能 |
+| 用户卡片上的「封禁」或「解封」 | 永久封禁或解除封禁，操作后按钮会原地切换 |
+| 在用户话题中发送 `/block` | 永久封禁该话题关联的用户 |
+| 在话题外发送 `/block <用户ID> [原因]` | 临时封禁指定用户 |
+| `/unblock <用户ID>` | 解除指定用户的封禁 |
+| `/blacklist`、`/stats`、`/view_filtered` | 查看黑名单、统计和数据库中已有的历史拦截记录 |
 
-```bash
-git pull
-docker compose up -d --build
-```
+设置 `AUTO_UNBLOCK_ENABLED=true` 后，临时封禁的用户可通过 Turnstile 自助解封。永久封禁由管理员解除。删除用户话题后，机器人在该用户下次发送待转发的消息、发现话题已不存在时重置验证。启用新人验证时，会在用户重新确认后创建新话题并补发消息。关闭话题时，机器人会在遇到关闭状态时尝试重新打开。
 
-[使用 Watchtower 自动更新本项目](watchtower/README.md)
+机器人默认对非管理员私聊按用户限制每分钟 30 条消息，可用 `MAX_MESSAGES_PER_MINUTE` 调整。首次超限会提示并丢弃该条消息，继续超限会永久封禁。
 
-### GitHub Actions 构建镜像
+## 可选功能
 
-在仓库的 **Actions → Docker Image CI → Run workflow** 里可以手动运行 Rust 测试、Docker 构建和容器测试。选择 `main` 并勾选 `publish` 可手动发布 `x0fun1/tg-2way-bot:latest`。推送到 `main` 也会自动触发测试和发布，发布包含 `linux/amd64` 和 `linux/arm64`。
+### 知识库自动回复
 
-发布前，在仓库的 **Settings → Secrets and variables → Actions** 添加名为 `DOCKERHUB_TOKEN` 的仓库密钥，值为 `x0fun1` 帐号具有写入权限的 Docker Hub 访问令牌。发布任务会在缺少该密钥时显示配置错误。 [Docker Hub 令牌文档](https://docs.docker.com/security/access-tokens/) · [仓库的 Actions 密钥](https://github.com/x0fun1/Telegram_Anti-harassment_two-way_chatbot/settings/secrets/actions)
+在 `/panel` 的「知识库」中查看现有条目，可用 `/kb_add 标题 | 内容` 添加、`/kb_edit ID 标题 | 内容` 编辑。在「AI 模型设置」中选择 Gemini 或 OpenAI 及对应模型，并在 `.env` 配置 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`。需要自定义 API 地址时使用对应的 `GEMINI_BASE_URL` 或 `OPENAI_BASE_URL`。
 
----
-### 使用 Docker Run
+在「知识库自动回复」中开启功能后，机器人会在私聊文本成功转发后尝试用知识库回答，生成的回复也会发到用户话题。Turnstile 验证和消息限速独立运行。
 
-```bash
-docker build -t tg-antiharassment-bot:local .
-docker run -d \
-  --name tg-antiharassment-bot \
-  --env-file .env \
-  -p 127.0.0.1:8080:8080 \
-  -v $(pwd)/data:/app/data \
-  --restart unless-stopped \
-  tg-antiharassment-bot:local
-```
-> **命令解析:**
-> - `-d`: 在后台运行容器。
-> - `--name tg-antiharassment-bot`: 为容器指定一个名字。
-> - `--env-file .env`: 将当前目录下的环境变量传给 Rust 程序。
-> - `-v $(pwd)/data:/app/data`: 将数据目录挂载出来，确保持久化存储。
-> - `--restart unless-stopped`: 容器退出时自动重启，保证服务高可用。
-> - `tg-antiharassment-bot:local`: 指定本地构建的镜像。
+### RSS 订阅
 
----
+管理员可在 `/panel` 的「RSS 订阅」中启停轮询，也可在私聊使用 `/rss_enable` 或 `/rss_disable`。使用 `/rss_add_user <用户ID>` 和 `/rss_rm_user <用户ID>` 管理授权。管理员和授权用户可在私聊使用 `/rss_add <链接>`、`/rss_list`、`/rss_remove <链接或编号>` 管理订阅。订阅源支持关键词过滤，页脚和链接预览按用户设置。
 
-## 🛠️ 手动部署
+默认轮询间隔为 300 秒。管理员可以用 `/rss_interval <秒数>` 调整，最小为 30 秒。设置保存在 `./data/rss_settings.json`，订阅默认保存在 `./data/rss_subscriptions.json`。`RSS_ENABLED`、`RSS_CHECK_INTERVAL`、`RSS_AUTHORIZED_USER_IDS` 和 `RSS_DATA_FILE` 用于初始化尚未保存的设置。
 
-也可以在宿主机上构建并运行 Rust 二进制。直接运行时可用 `TURNSTILE_LISTEN_ADDR` 自定义验证服务的监听地址。
+### 网络测试
 
-#### 1. 克隆项目
+网络测试管理员可在私聊用 `/addserver` 按提示添加 SSH 测试服务器，用 `/adduser <用户ID>` 和 `/rmuser <用户ID>` 管理授权。管理员和授权用户可以用 `/ping` 和 `/nexttrace` 从配置好的服务器发起诊断。路由追踪需要在测试服务器上安装 NextTrace。
 
-```bash
-git clone https://github.com/x0fun1/Telegram_Anti-harassment_two-way_chatbot.git
-cd Telegram_Anti-harassment_two-way_chatbot
-```
+服务保存服务器信息和授权到 `./data/network_test_config.json`。新部署以 `ADMIN_IDS` 初始化网络测试管理员名单，已有部署读取保存的名单。
 
-#### 2. 安装 Rust 工具链
+## 构建与发布
 
-安装 Rust 稳定版工具链和系统 OpenSSL 开发包。Debian/Ubuntu 可运行：
-
-```bash
-sudo apt-get install build-essential pkg-config libssl-dev
-cargo build --manifest-path rust-core/Cargo.toml --release --locked
-```
-
-#### 3. 配置环境变量
-
-复制 `.env.example` 文件为 `.env`，并填入您的配置。详细配置项请参考 Docker 部署部分的示例。
-
-```bash
-# 复制配置模板
-cp .env.example .env
-
-# 编辑.env文件
-nano .env
-```
-
-#### 4. 运行机器人
-
-```bash
-./rust-core/target/release/rust-core
-```
-
----
-
-## 📖 使用指南
-
-### 🔑 获取必要信息
-
-1.  **Bot Token**: 在 Telegram 中与 [@BotFather](https://t.me/BotFather) 对话，使用 `/newbot` 命令创建机器人即可获得。
-2.  **话题群组 ID**: 创建一个超级群组 (Supergroup)，在设置中启用“话题”(Topics) 功能。然后将您的机器人添加为该群组的管理员。在群组中发送/getid，机器人会自动回复包含群组 ID 的信息。
-3.  **Gemini API 密钥** (可选): 访问 [Google AI Studio](https://aistudio.google.com/api-keys) 创建并复制您的 API 密钥。
-
-### 📜 命令列表
-
-#### 用户命令
-- `/start` - 启动机器人，显示欢迎信息。
-- `/getid` - 显示当前用户/群组ID。
-- `/help` - 显示帮助信息。
-
-#### 管理员命令
-- `/panel` - 打开管理面板
-- `/block` - 对应话题直接发送永久拉黑用户。
-- `/blacklist` - 查看当前的黑名单列表。
-- `/stats` - 查看机器人运行统计信息。
-- `/view_filtered` - 查看数据库里保存的历史拦截记录。
-- `/autoreply` - 管理知识库自动回复；兼容旧版 add/edit/delete/list 命令及 `/kb_add` 快捷命令。
-
-> [!TIP]\
-> 更多命令请查看相应功能介绍中的详细说明
-
-机器人通过 Cloudflare Siteverify 核验验证凭证，并检查验证域名和会话是否匹配。Telegram 确认与发起账号绑定，每个会话只能确认一次。永久封禁由管理员处理。
-
-用户话题的资料卡和管理面板的用户详情会按当前状态显示「封禁」或「解封」。操作后按钮会原地更新。连续点击同一个「封禁」按钮只会执行一次封禁。
-
-从 Telegram 删除用户话题后，机器人会在该用户下次发消息、Telegram 返回话题不存在时清除原有验证和旧验证链接。启用了 `VERIFICATION_ENABLED` 时，用户需重新通过 Turnstile 并在 Telegram 确认，机器人随后创建新话题并转发暂存消息。关闭话题仍可自动重新打开，封禁记录也会保留。
-
-消息限速在验证前后均生效。默认每名用户每分钟最多处理 30 条消息。首次超限时机器人会警告并丢弃该消息，收到警告后再次超限会永久拉黑。管理员可以解除封禁。
-
----
-
-验证与反刷屏不使用 AI。知识库自动回复是独立的可选功能，只有管理员主动开启后才会调用已配置的 AI API。
-
-### 🤖 自动回复功能
-
-机器人支持基于知识库的智能自动回复功能，可以在用户消息转发后自动回答问题。
-
-管理员可以在 `/panel` →「AI 模型设置」中切换提供商，或从 Gemini、OpenAI API 返回的模型列表选择自动回复模型。
-
-#### 功能特点
-
-- **严格基于知识库**：AI 只会根据知识库中的内容回答，不会编造信息
-- **按需触发**：开启自动回复并配置知识库后，用户消息转发时会尝试生成回复
-- **Markdown 格式支持**：自动回复支持 Markdown 格式，提供更好的阅读体验
-- **管理员通知**：自动回复内容会同时发送给管理员，方便监控和管理
-
-<details>
-<summary>📝 更多详细说明 (点击展开)</summary>
-
-#### 使用步骤
-
-1. **开启自动回复**
-   - 使用 `/autoreply` 命令打开管理菜单
-   - 点击"开启自动回复"按钮
-
-2. **添加知识库条目**
-   - 方式一：在管理菜单中点击"添加知识条目"
-   - 方式二：使用命令 `/autoreply add <标题> <内容>`
-   - 示例：`/autoreply add 常见问题 这是问题的答案`
-
-3. **管理知识库**
-   - 使用 `/autoreply` 命令进入管理菜单
-   - 点击"管理知识库"查看所有条目
-   - 可以查看、编辑、删除知识条目
-
-#### 命令说明
-
-- `/autoreply` - 显示自动回复管理菜单
-- `/autoreply on` - 开启自动回复
-- `/autoreply off` - 关闭自动回复
-- `/autoreply add <标题> <内容>` - 添加知识条目
-- `/autoreply edit <ID> <标题> <内容>` - 编辑知识条目
-- `/autoreply delete <ID>` - 删除知识条目
-- `/autoreply list` - 列出所有知识条目
-
-#### 工作流程
-
-1. 用户发送消息
-2. 系统检查是否启用自动回复
-3. 如果启用，系统根据知识库生成回复
-4. 自动回复以 Markdown 格式发送给用户
-5. 自动回复内容同时发送给管理员（回复用户消息）
-
-#### 注意事项
-
-- 自动回复仅在知识库中有相关内容时才会触发
-- 如果知识库中没有相关内容，系统不会回复，等待管理员手动回复
-- 建议定期更新知识库，添加常见问题和答案
-</details>
-
----
-
----
-
-### 🌐 网络测试功能
-
-机器人集成了强大的网络测试功能，支持通过远程服务器进行网络诊断。
-
-#### 功能特点
-
-- **Ping 测试**：通过远程服务器执行 Ping 测试，统计丢包率和延迟信息
-- **路由追踪**：使用 NextTrace 工具进行路由追踪，支持 ICMP 和 TCP 模式
-- **多服务器支持**：支持配置多个测试服务器，灵活选择测试节点
-- **交互式操作**：提供命令式和交互式两种使用模式，操作简单直观
-- **权限管理**：管理员自动拥有权限，普通用户需要授权才能使用
-
-<details>
-<summary>📝 更多详细说明 (点击展开)</summary>
-
-#### 使用步骤
-
-1. **配置服务器**（管理员）
-   - 使用 `/addserver` 命令添加测试服务器
-   - 支持交互式向导，逐步输入服务器信息
-   - 或使用命令格式：`/addserver "服务器名称" host port username password`
-
-2. **授权用户**（管理员）
-   - 使用 `/adduser <user_id>` 将用户添加到授权列表
-   - 管理员自动拥有权限，无需手动添加
-
-3. **执行测试**（授权用户）
-   - 使用 `/ping` 命令进行 Ping 测试
-   - 使用 `/nexttrace` 命令进行路由追踪
-   - 支持命令式（直接提供参数）和交互式（按提示操作）两种模式
-
-#### 命令说明
-
-**用户命令：**
-- `/ping [目标] [次数]` - 执行 Ping 测试，例如：`/ping 8.8.8.8 10`
-- `/nexttrace [目标]` - 执行路由追踪，例如：`/nexttrace google.com`
-
-**管理员命令：**
-- `/adduser <user_id>` - 添加授权用户
-- `/rmuser <user_id>` - 删除授权用户
-- `/addserver` - 交互式添加服务器
-- `/addserver "名称" host port username password` - 快速添加服务器
-- `/rmserver` - 删除服务器（显示列表选择）
-- `/rmserver "服务器名称"` - 快速删除指定服务器
-- `/install_nexttrace` - 在服务器上安装 NextTrace 工具
-
-#### 配置说明
-
-网络测试配置保存在 `data/network_test_config.json` 文件中，首次使用时会自动创建。配置文件格式：
-
-```json
-{
-  "ADMIN_USERS": [123456789],
-  "AUTHORIZED_USERS": [123456789, 987654321],
-  "SERVERS": [
-    {
-      "name": "测试服务器",
-      "host": "example.com",
-      "port": 22,
-      "username": "user",
-      "password": "password"
-    }
-  ]
-}
-```
-
-**注意：**
-- 管理员列表会自动从主配置（`.env` 中的 `ADMIN_IDS`）同步
-- 服务器密码以明文形式存储，请妥善保管配置文件
-- 建议定期备份配置文件
-
-#### 工作流程
-
-1. 用户发送 `/ping` 或 `/nexttrace` 命令
-2. 系统检查用户权限（管理员自动通过）
-3. 用户选择测试服务器（如果配置了多个）
-4. 用户输入测试目标（交互式模式）
-5. 系统通过 SSH 连接到服务器执行测试
-6. 返回格式化的测试结果
-
-#### 注意事项
-
-- 首次使用前需要管理员先添加测试服务器
-- 普通用户需要管理员授权才能使用网络测试功能
-- 路由追踪功能需要服务器上安装 NextTrace 工具（可使用 `/install_nexttrace` 自动安装）
-</details>
-
----
-
-### 📰 RSS 订阅功能
-
-本项目已整合高并发 RSS 机器人，可直接在 Telegram 私聊里管理订阅并按关键词过滤更新。
-
-#### 功能特点
-- 支持任意数量的 RSS 链接，自动并发轮询，新增条目即时推送
-- 为每个订阅源配置关键词、定制页脚和链接预览策略
-
-<details>
-<summary>📝 更多详细说明 (点击展开)</summary>
-
-#### 提示
-- 初次运行会在 `RSS_DATA_FILE` 指定的位置创建 JSON 文件，文件可备份以迁移订阅数据。
-- 管理员也可以随时在 `/panel` → “RSS 功能管理” 中开关功能、查看订阅并执行删除操作。
-- 在 `.env` 中添加 `RSS_CHECK_INTERVAL=300` 控制轮询间隔（秒），建议 ≥ 120 
-
-#### 命令列表（仅限私聊）
-- `/rss_add <url>` `/rss_remove <url|ID>` `/rss_list`：管理订阅源
-- `/rss_addkeyword <id> <关键词>` `/rss_removekeyword <id> <关键词>` `/rss_listkeywords <id>` `/rss_removeallkeywords <id>`：维护关键词过滤
-- `/rss_setfooter [文本]` `/rss_togglepreview`：设置自定义页脚与链接预览
-- `/rss_add_user <user_id>` `/rss_rm_user <user_id>`：仅管理员可用，用于维护 RSS 授权用户列表
-
-#### 工作流程
-1. 用户通过命令添加订阅源，机器人会在后台解析标题并记录 `last_entry_id`
-2. 轮询任务按 `RSS_CHECK_INTERVAL` 间隔并发抓取所有订阅
-3. 新条目会按关键词过滤，最多推送 5 条；剩余条目使用摘要提示防止刷屏
-4. 消息会附带自定义页脚并遵循是否显示链接预览的设定
-5. RSS 命令仅对 `ADMIN_IDS` 以及 `RSS_AUTHORIZED_USER_IDS` 中的用户生效
-</details>
-
----
-
-## 🔧 配置说明
-
-所有配置项均通过 `.env` 文件进行管理。详细的变量说明请参考 [快速开始](#-快速开始-docker-推荐) 部分的 `.env` 文件示例。
-
----
-
-## 🤝 贡献指南
-
-欢迎任何形式的贡献！如果您有好的想法或发现了 Bug，请随时提交 Pull Request 或创建 Issue。
-
-在仓库根目录运行 Rust 测试。集成测试用本地模拟 Telegram API 启动真实的机器人二进制。
+本地可从仓库根目录运行 Rust 测试。
 
 ```bash
 cargo test --manifest-path rust-core/Cargo.toml --locked
 ```
 
-## 📄 许可证
+GitHub 的 **Actions → Docker Image CI → Run workflow** 可手动运行 Rust 检查、镜像构建和容器测试。选择 `main` 并勾选 `publish` 可发起发布，工作流也配置了 `main` 推送触发。发布任务构建 `linux/amd64` 和 `linux/arm64` 镜像，并推送到 `x0fun1/tg-2way-bot:latest`。 [工作流配置](.github/workflows/docker-publish.yml)
 
-本项目采用 [MIT 许可协议](LICENSE)。
+在 **Settings → Secrets and variables → Actions** 保存名为 `DOCKERHUB_TOKEN` 的仓库密钥，值为具有写入权限的 Docker Hub 访问令牌。 [Docker Hub 令牌文档](https://docs.docker.com/security/access-tokens/)
 
-## 🙏 致谢
+## 许可证
 
-- [teloxide](https://github.com/teloxide/teloxide) - Rust Telegram Bot 框架。
-- [Google Gemini](https://ai.google.dev/) - 提供强大的 AI 能力。
-
----
-
-<p align="center">
-  如果这个项目对你有帮助，请给个 Star ⭐️
-</p>
-<p align="center">
-  <a href="https://www.star-history.com/#Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot&type=date&legend=bottom-right">
-    <img src="https://api.star-history.com/svg?repos=Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot&type=date&legend=bottom-right" alt="Star History Chart">
-  </a>
-</p>
+本项目采用 MIT 许可协议。 [许可证和版权声明](LICENSE)
