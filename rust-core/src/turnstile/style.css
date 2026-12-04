@@ -1,0 +1,54 @@
+:root {
+  color-scheme: light;
+  font-family: Inter, system-ui, "Microsoft YaHei", sans-serif;
+  color: #122a3a;
+  background: #eef6fb;
+  line-height: 1.65;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  padding: clamp(28px, 12vh, 112px) 16px 24px;
+}
+
+main {
+  max-width: 444px;
+  margin-inline: auto;
+  padding: clamp(18px, 5vw, 32px);
+  background: #fff;
+  border: 1px solid #c6dce8;
+  border-top: 4px solid #14638e;
+  border-radius: 8px;
+}
+
+h1 {
+  margin: 0;
+  font-size: clamp(24px, 6vw, 30px);
+  line-height: 1.25;
+}
+
+p {
+  margin-block: 12px 20px;
+  color: #435f70;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 18px;
+  background: #14638e;
+  color: #fff;
+  border-radius: 6px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.button[hidden] { display: none; }
+
+.button:focus-visible {
+  outline: 2px solid #14638e;
+  outline-offset: 3px;
+}

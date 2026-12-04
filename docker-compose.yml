@@ -1,9 +1,18 @@
 services:
   TG-Antiharassment-Bot:
     container_name: TG-Antiharassment-Bot  # 容器名，可定义
-    image: weijiaqaq/tg-antiharassment-bot:latest
+    image: x0fun1/tg-2way-bot:latest
+    build: .
     restart: unless-stopped
+    init: true
     env_file:
-     - .env
+      - .env
+    environment:
+      TURNSTILE_PUBLIC_URL: "${TURNSTILE_PUBLIC_URL:-}"
+      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
+      TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
+      TURNSTILE_LISTEN_ADDR: "0.0.0.0:8080"
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
-     - ./data:/app/data
+      - ./data:/app/data

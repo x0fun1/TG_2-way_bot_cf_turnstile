@@ -1,0 +1,10 @@
+<form id="verification" method="post" action="/verify/{{code}}">
+  <input type="hidden" name="response">
+  <div class="cf-turnstile" data-sitekey="{{site_key}}" data-action="{{action}}"
+       data-cdata="{{code}}" data-response-field="false" data-theme="light"
+       data-callback="turnstilePassed" data-before-interactive-callback="turnstileNeedsInput"
+       data-error-callback="turnstileUnavailable" data-unsupported-callback="turnstileUnavailable"
+       data-timeout-callback="turnstileUnavailable"></div>
+</form>
+<a id="retry" class="button" href="/verify/{{code}}" hidden>重新验证</a>
+<noscript><p>请开启 JavaScript 后重新打开验证链接。</p></noscript>

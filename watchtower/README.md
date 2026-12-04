@@ -1,7 +1,10 @@
 # 通过 Watchtower 自动更新本项目
+
+请按[新人验证配置](../README.md#配置-cloudflare-turnstile)在 Compose 文件同目录的 `.env` 中设置 `TURNSTILE_PUBLIC_URL`、`TURNSTILE_SITE_KEY` 和 `TURNSTILE_SECRET_KEY`，并开通 HTTPS 验证地址。使用下方模板重建机器人容器，使环境变量和验证端口映射生效。
+
 1. 下载带有 Watchtower 配置的 docker-compose.yml
 ```bash
-wget https://raw.githubusercontent.com/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot/main/watchtower/docker-compose.yml
+wget https://raw.githubusercontent.com/x0fun1/Telegram_Anti-harassment_two-way_chatbot/main/watchtower/docker-compose.yml
 ```
 
 2. 编辑 docker-compose.yml （可选）

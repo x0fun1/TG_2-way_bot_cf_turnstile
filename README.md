@@ -1,14 +1,14 @@
 <h1 align="center">🛡️ Telegram 双向聊天机器人</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Python-3.10+-blue.svg" alt="Python Version">
+  <img src="https://img.shields.io/badge/Rust-2024-orange.svg" alt="Rust Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
   <a href="https://github.com/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot/stargazers">
     <img src="https://img.shields.io/github/stars/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot.svg?style=social&label=Star" alt="GitHub Stars">
   </a>
 </p>
 
-> 一个功能完善、支持 AI 驱动的 Telegram 双向聊天机器人，专为提升用户与管理员之间的沟通效率和安全性而设计。
+> 一个使用 Rust 构建的 Telegram 双向聊天机器人，提供 Cloudflare Turnstile 新人验证、反刷屏、双向消息转发、管理员工具和可选知识库自动回复。
 
 ---
 
@@ -30,39 +30,37 @@
 | :--- | :--- |
 | 💬 **话题群组管理** | 利用 Telegram Forum 功能，为每位用户创建独立对话线程，自动展示用户信息，便于消息追溯与管理。 |
 | 🔁 **双向格式同步** | 双向保留消息回复、选段引用、富文本与媒体格式，并将后续文本、说明和媒体编辑同步到对应消息。 |
-| 🤖 **AI 智能筛选** | 集成 Google Gemini API 及 OpenAI (兼容) API，可智能识别潜在的垃圾信息或恶意内容，并用于生成多样化的人机验证问题。支持动态切换模型和多模态识别。 |
-| 🛡️ **人机验证系统** | 新用户首次交互时需通过 AI 生成的验证问题，有效拦截自动化机器人骚扰。 |
-| ⚡ **高性能处理** | 基于 `asyncio` 的异步消息队列和多 Worker 并行处理机制，轻松应对高并发场景，杜绝消息堵塞。 |
+| 🛡️ **新人验证** | 新用户通过 Cloudflare Turnstile 验证，再从原 Telegram 私聊确认。 |
+| 🚦 **反刷屏** | 按用户限制每分钟消息量；首次超限会警告并丢弃消息，收到警告后再次超限会永久拉黑。 |
+| ⚡ **有界并发处理** | 基于 Tokio 的异步运行时和有界 Worker 队列，限制并行任务与消息积压。 |
 | 🖼️ **多媒体支持** | 无缝转发图片、视频、音频、文档等多种媒体格式，并完整保留 Markdown 格式。 |
-| ⚫ **黑名单管理** | 管理员可轻松拉黑/解封用户。被拉黑用户将收到友好提示，并可通过 AI 生成的问答挑战进行自助解封。 |
-| 🛡️ **内容审查豁免** | 管理员可以为信任用户设置临时或永久豁免，跳过 AI 内容审查，提升沟通效率。 |
+| ⚫ **黑名单管理** | 管理员可拉黑和解封用户。临时封禁用户可通过 Turnstile 申请自助解封。 |
 | 🔐 **权限控制** | 基于 Telegram ID 的多管理员权限系统，确保只有授权人员才能执行管理操作。 |
-| 🤖 **智能自动回复** | 基于知识库的 AI 自动回复功能，在内容审查通过后自动回答用户问题，支持 Markdown 格式，管理员可随时查看自动回复内容。 |
+| 🤖 **智能自动回复** | 可选的知识库 AI 自动回复功能，支持 Markdown 格式，管理员可随时查看自动回复内容。 |
 | 🌐 **网络测试工具** | 集成网络测试功能，支持通过远程服务器进行 Ping 测试和路由追踪（NextTrace），支持 ICMP 和 TCP 模式，方便进行网络诊断。 |
 | 📰 **RSS 订阅推送** | 在私聊中管理 RSS 列表、关键词和自定义页脚，并按需推送最新条目。 |
+
+新用户点击「开始验证」打开网页。Turnstile 会自动检查浏览器，需要交互时会显示复选框。网页验证通过后，点「返回 Telegram 确认」，机器人会核对发起验证的账号并转发最多 5 条暂存消息。
+
+升级时，`data` 中已通过验证的账号仍可继续聊天。旧验证按钮会失效，尚未验证的用户可以重新发送消息领取网页链接。若已确认某个通过旧验证的账号在刷屏，管理员可在对应话题回复该用户的消息并发送 `/block`，或使用用户信息卡上的封禁按钮永久封禁。
 
 ---
 
 ## 🚀 快速开始 (Docker 推荐)
 
-> [!TIP]\
-> 我们强烈推荐使用 Docker 进行部署，这可以为您免去环境配置的麻烦。
+使用 Docker Compose 部署。镜像运行 Rust 编译的机器人，节点上的 SQLite 数据保存在 `./data`。
 
-1. 首先，在您的服务器上创建一个目录，用于存放机器人的配置和数据。
+1. 克隆项目并进入目录：
 
 ```bash
-mkdir tg-bot-data
-cd tg-bot-data
+git clone https://github.com/x0fun1/Telegram_Anti-harassment_two-way_chatbot.git tg-bot
+cd tg-bot
 ```
 
-2. 下载 .env.example 配置文件模板，并重命名为 .env
+2. 复制并编辑环境变量模板：
 
 ```bash
-wget https://raw.githubusercontent.com/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot/main/.env.example -O .env
-```
-
-3. 编辑 .env 文件，填入您的配置
-```bash
+cp .env.example .env
 nano .env
 ```
 
@@ -87,7 +85,7 @@ ADMIN_IDS=123456789,987654321
 
 # --- 可选配置 ---
 
-# Gemini API配置 (如果您需要使用AI相关功能)
+# Gemini API配置 (如果您需要使用AI自动回复)
 # 从 Google AI Studio 获取
 GEMINI_API_KEY=your_gemini_api_key_here
 GEMINI_BASE_URL=
@@ -95,12 +93,6 @@ GEMINI_BASE_URL=
 # OpenAI API配置 (可选)
 OPENAI_API_KEY=your_openai_api_key_here
 OPENAI_BASE_URL=https://api.openai.com/v1
-
-# 是否启用AI自动识别垃圾信息和恶意内容
-ENABLE_AI_FILTER=true
-
-# AI判断的置信度阈值（0-100），高于此值才会被认为是恶意内容
-AI_CONFIDENCE_THRESHOLD=70
 
 # --- 功能开关 ---
 
@@ -122,13 +114,15 @@ MAX_WORKERS=5
 # 队列中消息的超时时间（秒）
 QUEUE_TIMEOUT=30
 
-# --- 验证配置 ---
+# --- Cloudflare Turnstile ---
 
-# 人机验证的超时时间（秒）
+# 启用新人验证或自助解封时填写，域名须与 Turnstile 控制台一致
+TURNSTILE_PUBLIC_URL=https://verify.example.com
+TURNSTILE_SITE_KEY=
+TURNSTILE_SECRET_KEY=
+
+# Telegram 验证链接的有效期（秒）
 VERIFICATION_TIMEOUT=300
-
-# 用户最大尝试验证次数
-MAX_VERIFICATION_ATTEMPTS=3
 
 # --- 速率限制 ---
 # 通常不需要修改
@@ -146,28 +140,44 @@ MAX_MESSAGES_PER_MINUTE=30
 ```
 </details>
 
---- 
-> [!TIP]\
-> 配置好 .env 文件，选择 Docker-compose / Docker 部署 Chatbot
+### 配置 Cloudflare Turnstile
 
-### 使用 Docker-Compose
+1. 在 Cloudflare 控制台进入 **Turnstile → Add widget**，选择 **Managed**，添加验证域名，例如 `verify.example.com`。免费计划即可，域名可以使用现有 DNS 和 HTTPS 服务。[Turnstile 计划](https://developers.cloudflare.com/turnstile/plans/)
+2. 在 `docker-compose.yml` 同目录的 `.env` 中填入下列变量。Compose 会把它们作为环境变量传给机器人容器。你也可以在运行 Compose 的 shell 中设置这三个变量，shell 中的值优先于 `.env`。
+3. 将该域名的 `/verify/` 请求转发到宿主机的 `http://127.0.0.1:8080`，保留完整路径。可以使用已有的 HTTPS 反向代理或 Cloudflare Tunnel。Compose 将容器内的验证服务绑定到宿主机回环地址，由代理提供公网 HTTPS。
 
-1. 下载 docker-compose.yml:
-```bash
-wget https://raw.githubusercontent.com/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot/main/docker-compose.yml
+| 环境变量 | 填写内容 |
+| --- | --- |
+| `TURNSTILE_PUBLIC_URL` | 完整公网 HTTPS 地址，例如 `https://verify.example.com`。填写域名根地址，机器人会生成 `/verify/` 链接。 |
+| `TURNSTILE_SITE_KEY` | Managed 组件的 **Site Key**，用于加载网页组件。 |
+| `TURNSTILE_SECRET_KEY` | 同一组件的 **Secret Key**，供服务端核验。请填在 `.env` 或部署环境中。 |
+
+验证链接默认有效 5 分钟。启用验证期间，若配置缺失或服务暂时不可用，已验证用户可以继续聊天，新用户和申请自助解封的用户需要在服务恢复后完成验证。
+
+如果在宿主机运行 Caddy，且域名已指向宿主机，可以用以下配置提供 HTTPS。
+
+```caddyfile
+verify.example.com {
+    reverse_proxy /verify/* 127.0.0.1:8080
+}
 ```
 
-2. 使用 Docker Compose 运行:
+启动后，用一个新 Telegram 账号向机器人发送消息，并确认「开始验证」能打开公网验证页、返回 Telegram 后消息能到达管理员话题。原来使用 `MAX_VERIFICATION_ATTEMPTS` 和 `VERIFICATION_COOLDOWN` 的部署可以从 `.env` 中删除这两项，网页验证会限制同一个链接的重复提交。
+
+### 使用 Docker Compose 启动
+
+在 `.env` 所在目录验证配置并启动。
+
 ```bash
-docker compose up -d
+docker compose config --quiet
+docker compose up -d --build
 ```
 
-更新容器：
+修改 `.env` 后运行 `docker compose up -d`，让容器重新载入环境变量。升级源码时保留现有的 `./data` 挂载目录，再拉取并构建。
+
 ```bash
-# 在tg-bot-data目录下，执行以下命令
-docker compose down
-docker compose pull
-docker compose up -d
+git pull
+docker compose up -d --build
 ```
 
 [使用 Watchtower 自动更新本项目](watchtower/README.md)
@@ -176,44 +186,43 @@ docker compose up -d
 ### 使用 Docker Run
 
 ```bash
+docker build -t tg-antiharassment-bot:local .
 docker run -d \
   --name tg-antiharassment-bot \
-  -v $(pwd)/.env:/app/.env \
+  --env-file .env \
+  -p 127.0.0.1:8080:8080 \
   -v $(pwd)/data:/app/data \
   --restart unless-stopped \
-  weijiaqaq/tg-antiharassment-bot:latest
+  tg-antiharassment-bot:local
 ```
 > **命令解析:**
 > - `-d`: 在后台运行容器。
 > - `--name tg-antiharassment-bot`: 为容器指定一个名字。
-> - `-v $(pwd)/.env:/app/.env`: 将您当前目录下的 `.env` 文件挂载到容器中。
+> - `--env-file .env`: 将当前目录下的环境变量传给 Rust 程序。
 > - `-v $(pwd)/data:/app/data`: 将数据目录挂载出来，确保持久化存储。
 > - `--restart unless-stopped`: 容器退出时自动重启，保证服务高可用。
-> - `weijiaqaq/tg-antiharassment-bot:latest`: 指定要运行的 Docker Hub 镜像。
+> - `tg-antiharassment-bot:local`: 指定本地构建的镜像。
 
 ---
 
 ## 🛠️ 手动部署
 
-如果您不想使用 Docker，也可以通过以下步骤手动部署。
+也可以在宿主机上构建并运行 Rust 二进制。直接运行时可用 `TURNSTILE_LISTEN_ADDR` 自定义验证服务的监听地址。
 
 #### 1. 克隆项目
 
 ```bash
-git clone https://github.com/Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot.git
+git clone https://github.com/x0fun1/Telegram_Anti-harassment_two-way_chatbot.git
 cd Telegram_Anti-harassment_two-way_chatbot
 ```
 
-#### 2. 安装依赖
+#### 2. 安装 Rust 工具链
+
+安装 Rust 稳定版工具链和系统 OpenSSL 开发包。Debian/Ubuntu 可运行：
 
 ```bash
-# 建议创建并激活虚拟环境
-python -m venv venv
-source venv/bin/activate  # Linux/Mac
-# venv\Scripts\activate  # Windows
-
-# 安装依赖
-pip install -r requirements.txt
+sudo apt-get install build-essential pkg-config libssl-dev
+cargo build --manifest-path rust-core/Cargo.toml --release --locked
 ```
 
 #### 3. 配置环境变量
@@ -228,10 +237,10 @@ cp .env.example .env
 nano .env
 ```
 
-#### 4. 运行Bot
+#### 4. 运行机器人
 
 ```bash
-python bot.py
+./rust-core/target/release/rust-core
 ```
 
 ---
@@ -256,20 +265,30 @@ python bot.py
 - `/block` - 对应话题直接发送永久拉黑用户。
 - `/blacklist` - 查看当前的黑名单列表。
 - `/stats` - 查看机器人运行统计信息。
+- `/view_filtered` - 查看数据库里保存的历史拦截记录。
+- `/autoreply` - 管理知识库自动回复；兼容旧版 add/edit/delete/list 命令及 `/kb_add` 快捷命令。
 
 > [!TIP]\
 > 更多命令请查看相应功能介绍中的详细说明
 
+机器人通过 Cloudflare Siteverify 核验验证凭证，并检查验证域名和会话是否匹配。Telegram 确认与发起账号绑定，每个会话只能确认一次。永久封禁由管理员处理。
+
+消息限速在验证前后均生效。默认每名用户每分钟最多处理 30 条消息。首次超限时机器人会警告并丢弃该消息，收到警告后再次超限会永久拉黑。管理员可以解除封禁。
+
 ---
+
+验证与反刷屏不使用 AI。知识库自动回复是独立的可选功能，只有管理员主动开启后才会调用已配置的 AI API。
 
 ### 🤖 自动回复功能
 
-机器人支持基于知识库的智能自动回复功能，可以在内容审查通过后自动回答用户的问题。
+机器人支持基于知识库的智能自动回复功能，可以在用户消息转发后自动回答问题。
+
+管理员可以在 `/panel` →「AI 模型设置」中切换提供商，或从 Gemini、OpenAI API 返回的模型列表选择自动回复模型。
 
 #### 功能特点
 
 - **严格基于知识库**：AI 只会根据知识库中的内容回答，不会编造信息
-- **内容审查后触发**：自动回复仅在内容审查通过后执行
+- **按需触发**：开启自动回复并配置知识库后，用户消息转发时会尝试生成回复
 - **Markdown 格式支持**：自动回复支持 Markdown 格式，提供更好的阅读体验
 - **管理员通知**：自动回复内容会同时发送给管理员，方便监控和管理
 
@@ -305,11 +324,10 @@ python bot.py
 #### 工作流程
 
 1. 用户发送消息
-2. 系统进行内容审查（AI 垃圾信息检测）
-3. 内容审查通过后，系统检查是否启用自动回复
-4. 如果启用，系统根据知识库生成回复
-5. 自动回复以 Markdown 格式发送给用户
-6. 自动回复内容同时发送给管理员（回复用户消息）
+2. 系统检查是否启用自动回复
+3. 如果启用，系统根据知识库生成回复
+4. 自动回复以 Markdown 格式发送给用户
+5. 自动回复内容同时发送给管理员（回复用户消息）
 
 #### 注意事项
 
@@ -319,87 +337,6 @@ python bot.py
 </details>
 
 ---
-
-### 🛡️ 内容审查豁免功能
-
-机器人支持为信任用户设置内容审查豁免，被豁免的用户可以跳过 AI 内容审查，直接发送消息。
-
-#### 功能特点
-
-- **临时豁免**：支持设置指定小时数的临时豁免，到期后自动恢复审查
-- **永久豁免**：支持设置永久豁免，适用于高度信任的用户
-- **话题操作**：在用户话题中直接发送命令即可豁免该用户，操作便捷
-- **状态查询**：可以随时查看用户的豁免状态和到期时间
-- **灵活管理**：支持随时移除豁免，恢复内容审查
-
-<details>
-<summary>📝 更多详细说明 (点击展开)</summary>
-
-#### 使用步骤
-
-1. **在用户话题中豁免用户**（推荐）
-   - 进入用户的话题
-   - 发送 `/exempt permanent [原因]` 永久豁免
-   - 或发送 `/exempt temp <小时数> [原因]` 临时豁免
-   - 例如：`/exempt temp 24 临时测试`
-
-2. **通过用户ID豁免**
-   - 使用 `/exempt <user_id> permanent [原因]` 永久豁免
-   - 或使用 `/exempt <user_id> temp <小时数> [原因]` 临时豁免
-
-3. **查看豁免状态**
-   - 在话题中发送 `/exempt` 查看该用户的豁免状态
-   - 或使用 `/exempt <user_id>` 查看指定用户的豁免状态
-
-4. **移除豁免**
-   - 在话题中发送 `/exempt remove`
-   - 或使用 `/exempt <user_id> remove`
-
-#### 命令说明
-
-**在话题中使用：**
-- `/exempt` - 查看当前用户的豁免状态
-- `/exempt permanent [原因]` - 永久豁免该用户
-- `/exempt temp <小时数> [原因]` - 临时豁免该用户（例如：`/exempt temp 24`）
-- `/exempt remove` - 移除该用户的豁免
-
-**通过用户ID使用：**
-- `/exempt <user_id>` - 查看指定用户的豁免状态
-- `/exempt <user_id> permanent [原因]` - 永久豁免指定用户
-- `/exempt <user_id> temp <小时数> [原因]` - 临时豁免指定用户
-- `/exempt <user_id> remove` - 移除指定用户的豁免
-
-#### 使用示例
-
-```bash
-# 在用户话题中永久豁免
-/exempt permanent 信任用户，无需审查
-
-# 在用户话题中临时豁免24小时
-/exempt temp 24 临时测试
-
-# 通过用户ID永久豁免
-/exempt 123456789 permanent 管理员信任
-
-# 移除豁免
-/exempt remove
-```
-
-#### 工作流程
-
-1. 管理员在用户话题中发送豁免命令
-2. 系统记录豁免信息（永久或临时）
-3. 用户发送消息时，系统检查豁免状态
-4. 如果用户被豁免，跳过 AI 内容审查，直接转发消息
-5. 临时豁免到期后，自动恢复内容审查
-
-#### 注意事项
-
-- 豁免功能仅跳过内容审查，其他功能（如速率限制、黑名单检查）仍然有效
-- 临时豁免到期后会自动恢复审查，无需手动操作
-- 建议谨慎使用永久豁免，仅对高度信任的用户使用
-- 可以随时通过 `/exempt remove` 移除豁免
-</details>
 
 ---
 
@@ -534,13 +471,19 @@ python bot.py
 
 欢迎任何形式的贡献！如果您有好的想法或发现了 Bug，请随时提交 Pull Request 或创建 Issue。
 
+在仓库根目录运行 Rust 测试。集成测试用本地模拟 Telegram API 启动真实的机器人二进制。
+
+```bash
+cargo test --manifest-path rust-core/Cargo.toml --locked
+```
+
 ## 📄 许可证
 
 本项目采用 [MIT 许可协议](LICENSE)。
 
 ## 🙏 致谢
 
-- [python-telegram-bot](https://github.com/python-telegram-bot/python-telegram-bot) - 优秀的 Telegram Bot 框架。
+- [teloxide](https://github.com/teloxide/teloxide) - Rust Telegram Bot 框架。
 - [Google Gemini](https://ai.google.dev/) - 提供强大的 AI 能力。
 
 ---

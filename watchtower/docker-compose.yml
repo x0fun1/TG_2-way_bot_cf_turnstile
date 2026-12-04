@@ -1,22 +1,31 @@
 services:
   TG-Antiharassment-Bot:
     container_name: TG-Antiharassment-Bot
-    image: weijiaqaq/tg-antiharassment-bot:latest
+    image: x0fun1/tg-2way-bot:latest
     restart: unless-stopped
+    init: true
     env_file:
-     - .env
+      - .env
+    environment:
+      TURNSTILE_PUBLIC_URL: "${TURNSTILE_PUBLIC_URL:-}"
+      TURNSTILE_SITE_KEY: "${TURNSTILE_SITE_KEY:-}"
+      TURNSTILE_SECRET_KEY: "${TURNSTILE_SECRET_KEY:-}"
+      TURNSTILE_LISTEN_ADDR: "0.0.0.0:8080"
+    ports:
+      - "127.0.0.1:8080:8080"
     volumes:
-     - ./data:/app/data
-     
+      - ./data:/app/data
+
   watchtower:
     image: containrrr/watchtower
     container_name: watchtower
     restart: unless-stopped
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-    env_file:
-      - .env
-    command: --cleanup --interval 3600 TG-Antiharassment-Bot 
+    environment:
+      WATCHTOWER_NOTIFICATIONS: "${WATCHTOWER_NOTIFICATIONS:-}"
+      WATCHTOWER_NOTIFICATION_URL: "${WATCHTOWER_NOTIFICATION_URL:-}"
+    command: --cleanup --interval 3600 TG-Antiharassment-Bot
     logging:
       driver: "json-file"
       options:

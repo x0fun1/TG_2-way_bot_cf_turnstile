@@ -1,0 +1,17 @@
+.git
+.github
+.fast
+.vscode
+.idea
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+data
+backups
+logs
+rust-core/target
+**/target
+README.md
+LICENSE
