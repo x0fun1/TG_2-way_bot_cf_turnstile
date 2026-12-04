@@ -186,7 +186,7 @@ docker compose up -d --build
 
 在仓库的 **Actions → Docker Image CI → Run workflow** 里可以手动运行 Rust 测试、Docker 构建和容器测试。选择 `main` 并勾选 `publish` 可手动发布 `x0fun1/tg-2way-bot:latest`。推送到 `main` 也会自动触发测试和发布，发布包含 `linux/amd64` 和 `linux/arm64`。
 
-发布前，在仓库的 **Settings → Secrets and variables → Actions** 添加名为 `DOCKERHUB_TOKEN` 的仓库密钥，值为 `x0fun1` 帐号具有写入权限的 Docker Hub 访问令牌。
+发布前，在仓库的 **Settings → Secrets and variables → Actions** 添加名为 `DOCKERHUB_TOKEN` 的仓库密钥，值为 `x0fun1` 帐号具有写入权限的 Docker Hub 访问令牌。发布任务会在缺少该密钥时显示配置错误。 [Docker Hub 令牌文档](https://docs.docker.com/security/access-tokens/) · [仓库的 Actions 密钥](https://github.com/x0fun1/Telegram_Anti-harassment_two-way_chatbot/settings/secrets/actions)
 
 ---
 ### 使用 Docker Run
