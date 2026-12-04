@@ -182,6 +182,12 @@ docker compose up -d --build
 
 [使用 Watchtower 自动更新本项目](watchtower/README.md)
 
+### GitHub Actions 构建镜像
+
+在仓库的 **Actions → Docker Image CI → Run workflow** 里可以手动运行 Rust 测试、Docker 构建和容器测试。选择 `main` 并勾选 `publish` 可手动发布 `x0fun1/tg-2way-bot:latest`。推送到 `main` 也会自动触发测试和发布，发布包含 `linux/amd64` 和 `linux/arm64`。
+
+发布前，在仓库的 **Settings → Secrets and variables → Actions** 添加名为 `DOCKERHUB_TOKEN` 的仓库密钥，值为 `x0fun1` 帐号具有写入权限的 Docker Hub 访问令牌。
+
 ---
 ### 使用 Docker Run
 

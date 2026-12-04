@@ -5,6 +5,18 @@ on:
     branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish latest to Docker Hub from main
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  PUBLISH_IMAGE: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish) }}
 
 jobs:
 
@@ -31,33 +43,45 @@ jobs:
         docker compose -f watchtower/docker-compose.yml config --quiet
 
     - name: Set up QEMU
+      if: github.event_name == 'pull_request' || env.PUBLISH_IMAGE == 'true'
       uses: docker/setup-qemu-action@v3
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v3
 
     - name: Build Linux runtime image
-      run: docker build --platform linux/amd64 --tag tg-antiharassment-bot-smoke:ci .
+      run: docker buildx build --load --platform linux/amd64 --tag tg-antiharassment-bot-smoke:ci .
 
     - name: Exercise container and report resources
       env:
         RUST_SMOKE_IMAGE: tg-antiharassment-bot-smoke:ci
       run: cargo +stable test --manifest-path rust-core/Cargo.toml --locked --test bot_smoke -- --nocapture
 
-    - name: Login to DockerHub
-      if: github.event_name != 'pull_request'
+    - name: Check Docker Hub publishing token
+      if: env.PUBLISH_IMAGE == 'true'
+      env:
+        DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+      run: |
+        if [ -z "$DOCKERHUB_TOKEN" ]; then
+          echo '::error::Add the DOCKERHUB_TOKEN repository secret to publish to Docker Hub.'
+          exit 1
+        fi
+
+    - name: Login to Docker Hub
+      if: env.PUBLISH_IMAGE == 'true'
       uses: docker/login-action@v3
       with:
         username: x0fun1
         password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-    - name: Build and push
+    - name: Build multi-platform image
+      if: github.event_name == 'pull_request' || env.PUBLISH_IMAGE == 'true'
       uses: docker/build-push-action@v5
       with:
         context: .
         file: ./Dockerfile
         platforms: linux/amd64,linux/arm64
-        push: ${{ github.event_name != 'pull_request' }}
+        push: ${{ env.PUBLISH_IMAGE == 'true' }}
         tags: x0fun1/tg-2way-bot:latest
         cache-from: type=gha
         cache-to: type=gha,mode=max
