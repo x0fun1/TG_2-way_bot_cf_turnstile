@@ -155,10 +155,10 @@ impl Web {
         )
     }
 
-    fn completed(&self, code: &str) -> Response {
+    fn completed(&self, code: &str, status: StatusCode) -> Response {
         let href = format!("https://t.me/{}?start=verify_{code}", self.bot_username);
         page(
-            StatusCode::OK,
+            status,
             "网页验证通过",
             "请使用刚才发送消息的账号返回机器人私聊。如果 Telegram 显示「开始」按钮，请点一下。",
             &button(&href, "返回 Telegram 确认"),
@@ -182,7 +182,7 @@ async fn verify_page(State(web): State<Arc<Web>>, Path(code): Path<String>) -> R
         return web.expired();
     }
     match database::browser_verification(&web.db, &code).await {
-        Ok(Some(true)) => web.completed(&code),
+        Ok(Some(true)) => web.completed(&code, StatusCode::OK),
         Ok(Some(false)) => page(
             StatusCode::OK,
             "人机验证",
@@ -224,24 +224,9 @@ async fn submit_token(
     if form.response.is_empty() || form.response.len() > 2048 {
         return retry(StatusCode::BAD_REQUEST, "验证凭证无效，请重试。", &code);
     }
-    match database::browser_verification(&web.db, &code).await {
-        Ok(Some(false)) => {}
-        Ok(Some(true)) => return verified_redirect(&code),
-        Ok(None) => return web.expired(),
-        Err(error) => return database_unavailable(&code, error),
-    }
     match database::reserve_verification_submit(&web.db, &code).await {
         Ok(true) => {}
-        Ok(false) => {
-            return match database::browser_verification(&web.db, &code).await {
-                Ok(Some(true)) => verified_redirect(&code),
-                Ok(Some(false)) => {
-                    retry(StatusCode::TOO_MANY_REQUESTS, "请稍等几秒再重试。", &code)
-                }
-                Ok(None) => web.expired(),
-                Err(error) => database_unavailable(&code, error),
-            };
-        }
+        Ok(false) => return inactive_submission(&web, &code).await,
         Err(error) => return database_unavailable(&code, error),
     }
     let verification = async {
@@ -282,8 +267,17 @@ async fn submit_token(
     }
     match database::mark_browser_verified(&web.db, &code).await {
         Ok(true) => verified_redirect(&code),
-        Ok(false) => web.expired(),
+        Ok(false) => inactive_submission(&web, &code).await,
         Err(error) => database_unavailable(&code, error),
+    }
+}
+
+async fn inactive_submission(web: &Web, code: &str) -> Response {
+    match database::browser_verification(&web.db, code).await {
+        Ok(Some(true)) => web.completed(code, StatusCode::CONFLICT),
+        Ok(Some(false)) => retry(StatusCode::TOO_MANY_REQUESTS, "请稍等几秒再重试。", code),
+        Ok(None) => web.expired(),
+        Err(error) => database_unavailable(code, error),
     }
 }
 
@@ -400,6 +394,20 @@ mod tests {
                     .is_verified
             );
             if kind == "valid" {
+                let repeated = client
+                    .post(&url)
+                    .form(&[("response", format!("{kind}:{code}"))])
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(repeated.status(), StatusCode::CONFLICT);
+                assert!(
+                    repeated
+                        .text()
+                        .await
+                        .unwrap()
+                        .contains(&format!("https://t.me/ExampleBot?start=verify_{code}"))
+                );
                 let html = client.get(&url).send().await.unwrap().text().await.unwrap();
                 assert!(html.contains(&format!("https://t.me/ExampleBot?start=verify_{code}")));
                 assert_eq!(
@@ -410,6 +418,16 @@ mod tests {
                 );
                 assert_eq!(
                     client.get(&url).send().await.unwrap().status(),
+                    StatusCode::GONE
+                );
+                assert_eq!(
+                    client
+                        .post(&url)
+                        .form(&[("response", format!("{kind}:{code}"))])
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
                     StatusCode::GONE
                 );
             } else {

@@ -188,14 +188,40 @@ pub async fn set_verified(db: &SqlitePool, id: i64, value: bool) -> Result<()> {
         .await?;
     Ok(())
 }
-pub async fn set_thread(db: &SqlitePool, id: i64, thread: i64) -> Result<()> {
-    sqlx::query("UPDATE users SET thread_id=? WHERE user_id=?")
+pub(crate) async fn assign_thread(db: &SqlitePool, id: i64, thread: i64) -> Result<bool> {
+    let updated = sqlx::query("UPDATE users SET thread_id=? WHERE user_id=? AND thread_id IS NULL")
         .bind(thread)
         .bind(id)
         .execute(db)
         .await?;
-    Ok(())
+    Ok(updated.rows_affected() == 1)
 }
+
+pub(crate) async fn reset_deleted_topic(db: &SqlitePool, id: i64, thread: i64) -> Result<bool> {
+    let mut tx = db.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE users SET thread_id=NULL,is_verified=0 WHERE user_id=? AND thread_id=?",
+    )
+    .bind(id)
+    .bind(thread)
+    .execute(&mut *tx)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query("DELETE FROM turnstile_sessions WHERE user_id=?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM message_mappings WHERE user_id=? AND thread_id=?")
+        .bind(id)
+        .bind(thread)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 pub async fn blacklist(
     db: &SqlitePool,
     id: i64,
@@ -203,25 +229,56 @@ pub async fn blacklist(
     by: i64,
     permanent: bool,
 ) -> Result<()> {
+    apply_blacklist(db, id, reason, by, permanent, true).await?;
+    Ok(())
+}
+
+pub(crate) async fn set_card_blacklist(
+    db: &SqlitePool,
+    id: i64,
+    by: i64,
+    blocked: bool,
+) -> Result<bool> {
+    if blocked {
+        apply_blacklist(db, id, "用户信息卡片快捷封禁", by, true, false).await
+    } else {
+        remove_blacklist(db, id, true).await
+    }
+}
+
+async fn apply_blacklist(
+    db: &SqlitePool,
+    id: i64,
+    reason: &str,
+    by: i64,
+    permanent: bool,
+    replace: bool,
+) -> Result<bool> {
     let mut tx = db.begin().await?;
     sqlx::query("INSERT OR IGNORE INTO users (user_id,first_name) VALUES (?,?)")
         .bind(id)
         .bind(format!("User_{id}"))
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "UPDATE users SET is_blacklisted=1,blacklist_strikes=blacklist_strikes+1 WHERE user_id=?",
-    )
-    .bind(id)
-    .execute(&mut *tx)
-    .await?;
-    sqlx::query(
-        "INSERT OR REPLACE INTO blacklist (user_id,reason,blocked_by,permanent) VALUES (?,?,?,?)",
+    let inserted = sqlx::query(
+        "INSERT OR REPLACE INTO blacklist (user_id,reason,blocked_by,permanent)
+         SELECT ?,?,?,? WHERE ? OR NOT EXISTS (SELECT 1 FROM blacklist WHERE user_id=?)",
     )
     .bind(id)
     .bind(reason)
     .bind(by)
     .bind(permanent as i64)
+    .bind(replace)
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    if inserted.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "UPDATE users SET is_blacklisted=1,blacklist_strikes=blacklist_strikes+1 WHERE user_id=?",
+    )
+    .bind(id)
     .execute(&mut *tx)
     .await?;
     // Invalidate any link issued before this admin action.
@@ -230,7 +287,7 @@ pub async fn blacklist(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 pub async fn rate_limit_ban(db: &SqlitePool, id: i64, bot_id: i64) -> Result<()> {
     let mut tx = db.begin().await?;
@@ -268,12 +325,21 @@ pub async fn blacklist_status(db: &SqlitePool, id: i64) -> Result<Option<(bool, 
     )
 }
 pub async fn unblacklist(db: &SqlitePool, id: i64) -> Result<()> {
+    remove_blacklist(db, id, false).await?;
+    Ok(())
+}
+
+async fn remove_blacklist(db: &SqlitePool, id: i64, only_if_blocked: bool) -> Result<bool> {
     let mut tx = db.begin().await?;
-    sqlx::query("UPDATE users SET is_blacklisted=0,blacklist_strikes=0 WHERE user_id=?")
+    let removed = sqlx::query("DELETE FROM blacklist WHERE user_id=?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM blacklist WHERE user_id=?")
+    let changed = removed.rows_affected() == 1;
+    if only_if_blocked && !changed {
+        return Ok(false);
+    }
+    sqlx::query("UPDATE users SET is_blacklisted=0,blacklist_strikes=0 WHERE user_id=?")
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -282,7 +348,7 @@ pub async fn unblacklist(db: &SqlitePool, id: i64) -> Result<()> {
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(changed)
 }
 pub async fn counts(db: &SqlitePool) -> Result<(i64, i64)> {
     let users = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
@@ -467,8 +533,23 @@ pub async fn save_mappings(db: &SqlitePool, mappings: &[Mapping]) -> Result<()> 
             matches!(m.origin_side.as_str(), "user" | "admin"),
             "origin_side must be either 'user' or 'admin'"
         );
-        sqlx::query("INSERT INTO message_mappings (user_id,user_chat_id,user_message_id,admin_chat_id,admin_message_id,thread_id,origin_side) VALUES (?,?,?,?,?,?,?) ON CONFLICT DO NOTHING")
-        .bind(m.user_id).bind(m.user_chat_id).bind(m.user_message_id).bind(m.admin_chat_id).bind(m.admin_message_id).bind(m.thread_id).bind(&m.origin_side).execute(&mut *tx).await?;
+        sqlx::query(
+            "INSERT INTO message_mappings
+             (user_id,user_chat_id,user_message_id,admin_chat_id,admin_message_id,thread_id,origin_side)
+             SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM users WHERE user_id=? AND thread_id=?)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(m.user_id)
+        .bind(m.user_chat_id)
+        .bind(m.user_message_id)
+        .bind(m.admin_chat_id)
+        .bind(m.admin_message_id)
+        .bind(m.thread_id)
+        .bind(&m.origin_side)
+        .bind(m.user_id)
+        .bind(m.thread_id)
+        .execute(&mut *tx)
+        .await?;
     }
     for expected in mappings {
         let user = sqlx::query_as::<_, (i64, i64, i32, i64, i32, i64, String)>(
@@ -489,7 +570,7 @@ pub async fn save_mappings(db: &SqlitePool, mappings: &[Mapping]) -> Result<()> 
         .map(mapping_from_tuple);
         anyhow::ensure!(
             user.as_ref() == Some(expected) && admin.as_ref() == Some(expected),
-            "message endpoint is already associated with a different mapping"
+            "topic assignment changed or message endpoint is associated with a different mapping"
         );
     }
     tx.commit().await?;
@@ -639,7 +720,7 @@ pub async fn reserve_verification_submit(db: &SqlitePool, code: &str) -> Result<
 
 pub async fn mark_browser_verified(db: &SqlitePool, code: &str) -> Result<bool> {
     let updated = sqlx::query(
-        "UPDATE turnstile_sessions SET passed=1 WHERE code=? AND expires_at>unixepoch()",
+        "UPDATE turnstile_sessions SET passed=1 WHERE code=? AND expires_at>unixepoch() AND passed=0",
     )
     .bind(code)
     .execute(db)
@@ -749,6 +830,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!created.is_verified);
+        assert!(assign_thread(&db, 42, 30).await.unwrap());
         let code = issue_verification(&db, 42, VerificationPurpose::Admission, 300)
             .await
             .unwrap();
@@ -801,6 +883,12 @@ mod tests {
             thread_id: 301,
             origin_side: "user".into(),
         };
+        assert!(
+            assign_thread(&db, original.user_id, original.thread_id)
+                .await
+                .unwrap()
+        );
+        assert!(assign_thread(&db, 42, 302).await.unwrap());
         save_mappings(&db, std::slice::from_ref(&original))
             .await
             .unwrap();
@@ -816,6 +904,7 @@ mod tests {
         let changed = Mapping {
             user_id: 42,
             admin_message_id: 202,
+            thread_id: 302,
             ..original.clone()
         };
         assert!(

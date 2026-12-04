@@ -142,7 +142,7 @@ MAX_MESSAGES_PER_MINUTE=30
 
 ### 配置 Cloudflare Turnstile
 
-1. 在 Cloudflare 控制台进入 **Turnstile → Add widget**，选择 **Managed**，添加验证域名，例如 `verify.example.com`。免费计划即可，域名可以使用现有 DNS 和 HTTPS 服务。[Turnstile 计划](https://developers.cloudflare.com/turnstile/plans/)
+1. 在 Cloudflare 控制台打开要接入的 Turnstile 组件。确认公网验证地址的主机名已列在组件的 **Hostname management** 中，例如 `verify.example.com`。[管理 Turnstile 组件](https://developers.cloudflare.com/turnstile/get-started/widget-management/dashboard/)
 2. 在 `docker-compose.yml` 同目录的 `.env` 中填入下列变量。Compose 会把它们作为环境变量传给机器人容器。你也可以在运行 Compose 的 shell 中设置这三个变量，shell 中的值优先于 `.env`。
 3. 将该域名的 `/verify/` 请求转发到宿主机的 `http://127.0.0.1:8080`，保留完整路径。可以使用已有的 HTTPS 反向代理或 Cloudflare Tunnel。Compose 将容器内的验证服务绑定到宿主机回环地址，由代理提供公网 HTTPS。
 
@@ -272,6 +272,10 @@ nano .env
 > 更多命令请查看相应功能介绍中的详细说明
 
 机器人通过 Cloudflare Siteverify 核验验证凭证，并检查验证域名和会话是否匹配。Telegram 确认与发起账号绑定，每个会话只能确认一次。永久封禁由管理员处理。
+
+用户话题的资料卡和管理面板的用户详情会按当前状态显示「封禁」或「解封」。操作后按钮会原地更新。连续点击同一个「封禁」按钮只会执行一次封禁。
+
+从 Telegram 删除用户话题后，机器人会在该用户下次发消息、Telegram 返回话题不存在时清除原有验证和旧验证链接。启用了 `VERIFICATION_ENABLED` 时，用户需重新通过 Turnstile 并在 Telegram 确认，机器人随后创建新话题并转发暂存消息。关闭话题仍可自动重新打开，封禁记录也会保留。
 
 消息限速在验证前后均生效。默认每名用户每分钟最多处理 30 条消息。首次超限时机器人会警告并丢弃该消息，收到警告后再次超限会永久拉黑。管理员可以解除封禁。
 

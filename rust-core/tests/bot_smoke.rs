@@ -16,6 +16,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
 use std::{
+    collections::HashMap,
     fs::{self, File},
     path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
@@ -41,6 +42,7 @@ struct TelegramData {
     calls: Vec<Call>,
     message_count: i64,
     topic_count: i64,
+    topic_errors: HashMap<i64, &'static str>,
     retried_edit: bool,
 }
 
@@ -66,6 +68,21 @@ impl Telegram {
                 "chat_instance": "fixture", "data": data,
             }),
         );
+    }
+
+    fn set_topic_error(&self, thread: i64, description: &'static str) {
+        self.0
+            .lock()
+            .unwrap()
+            .topic_errors
+            .insert(thread, description);
+    }
+
+    async fn wait_answer(&self, query: &str, text: &str) -> Result<Call> {
+        self.wait("answercallbackquery", |call| {
+            call["callback_query_id"] == query && contains(call, "text", text)
+        })
+        .await
     }
 
     async fn wait(&self, method: &str, matches: impl Fn(&Value) -> bool) -> Result<Call> {
@@ -136,6 +153,8 @@ fn person(id: i64) -> Value {
         json!({"id": BOT, "is_bot": true, "first_name":"Fixture", "username":"FixtureBot",
             "can_join_groups":true, "can_read_all_group_messages":false, "supports_inline_queries":false,
             "has_main_web_app":false})
+    } else if id == 101 {
+        json!({"id":id,"is_bot":false,"first_name":"Fixture 101","username":"fixture_user"})
     } else {
         json!({"id":id, "is_bot":false,"first_name":format!("Fixture {id}")})
     }
@@ -217,6 +236,12 @@ async fn telegram_api(
         return reply_json(json!({"ok":true,"result":lines}));
     }
     let mut data = telegram.0.lock().unwrap();
+    if matches!(method.as_str(), "copymessage" | "copymessages")
+        && let Some(thread) = input["message_thread_id"].as_i64()
+        && let Some(description) = data.topic_errors.get(&thread)
+    {
+        return reply_json(json!({"ok":false,"error_code":400,"description":description}));
+    }
     let output = match method.as_str() {
         "getme" => person(BOT),
         "getwebhookinfo" => {
@@ -226,9 +251,14 @@ async fn telegram_api(
             data.topic_count += 1;
             json!({"message_thread_id":99+data.topic_count,"name":input["name"],"icon_color":7322096})
         }
+        "reopenforumtopic" => {
+            data.topic_errors
+                .remove(&input["message_thread_id"].as_i64().unwrap());
+            json!(true)
+        }
         "getuserprofilephotos" => json!({"total_count":0,"photos":[]}),
-        "sendmessage" | "editmessagetext" => {
-            telegram_message(&mut data, &input, method == "editmessagetext")
+        "sendmessage" | "editmessagetext" | "editmessagereplymarkup" => {
+            telegram_message(&mut data, &input, method != "sendmessage")
         }
         "copymessage" => {
             data.message_count += 1;
@@ -311,6 +341,8 @@ impl BotProcess {
             {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&data, fs::Permissions::from_mode(0o777))?;
+                // The fixture and the bot container write the same database under different UIDs.
+                fs::set_permissions(&fixture_db, fs::Permissions::from_mode(0o666))?;
             }
             let name = format!("telegram-smoke-{:016x}", rand::random::<u64>());
             let mut command = Command::new("docker");
@@ -416,7 +448,8 @@ async fn seed(db_path: &FsPath, api: &str) -> Result<()> {
         sqlx::query("INSERT INTO turnstile_sessions (user_id,code,purpose,expires_at,passed) VALUES (?,?,?,unixepoch()+600,1)")
             .bind(user).bind(format!("{:032x}", rand::random::<u128>())).bind(purpose).execute(&pool).await?;
     }
-    sqlx::raw_sql("INSERT INTO users (user_id,first_name,is_verified) VALUES (105,'Legacy',1);
+    sqlx::raw_sql("INSERT INTO users (user_id,first_name,is_verified,thread_id)
+         VALUES (105,'Legacy',1,NULL),(108,'Existing topic',1,701),(109,'Album topic',1,702);
         INSERT INTO blacklist (user_id,reason,blocked_by) VALUES (106,'Temporary',500);
         INSERT INTO filtered_messages (user_id,message_id,content,reason) VALUES (105,10,'legacy moderation item','archive');")
         .execute(&pool).await?;
@@ -429,6 +462,148 @@ async fn seed(db_path: &FsPath, api: &str) -> Result<()> {
         json!({"105":{"rss_feeds":{(url):{"title":"Legacy RSS","last_entry_id":"one"}}}})
             .to_string(),
     )?;
+    Ok(())
+}
+
+async fn exercise_user_card_moderation(
+    telegram: &Telegram,
+    db: &SqlitePool,
+    thread: i64,
+) -> Result<()> {
+    let card = telegram
+        .wait("sendmessage", |call| {
+            call["message_thread_id"] == thread && contains(call, "text", "用户信息")
+        })
+        .await?
+        .output;
+    let button_path = "/reply_markup/inline_keyboard/0/0";
+    let contact_path = "/reply_markup/inline_keyboard/0/1";
+    assert_eq!(card.pointer(button_path).unwrap()["text"], "封禁");
+    telegram.click(ADMIN, "card-ban", &card, "usercard_ban_101");
+    telegram.wait_answer("card-ban", "用户已永久封禁").await?;
+    let banned = telegram
+        .wait("editmessagereplymarkup", |call| {
+            call["message_id"] == card["message_id"]
+                && call
+                    .pointer(button_path)
+                    .is_some_and(|button| button["text"] == "解封")
+        })
+        .await?
+        .output;
+    assert_eq!(
+        banned.pointer(button_path).unwrap()["callback_data"],
+        "usercard_unban_101"
+    );
+    assert_eq!(banned.pointer(contact_path), card.pointer(contact_path));
+    assert!(banned.pointer(contact_path).is_some());
+
+    telegram.click(ADMIN, "card-ban-again", &card, "usercard_ban_101");
+    telegram.wait_answer("card-ban-again", "当前已封禁").await?;
+    let mut legacy = card.clone();
+    legacy.pointer_mut(button_path).unwrap()["callback_data"] = json!("usercard_block_101");
+    telegram.click(ADMIN, "legacy-card-ban", &legacy, "usercard_block_101");
+    telegram
+        .wait_answer("legacy-card-ban", "当前已封禁")
+        .await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT blacklist_strikes FROM users WHERE user_id=101")
+            .fetch_one(db)
+            .await?,
+        1
+    );
+
+    telegram.click(ADMIN, "card-unban", &banned, "usercard_unban_101");
+    telegram.wait_answer("card-unban", "用户已解封").await?;
+    telegram
+        .wait("editmessagereplymarkup", |call| {
+            call["message_id"] == card["message_id"]
+                && call
+                    .pointer(button_path)
+                    .is_some_and(|button| button["text"] == "封禁")
+        })
+        .await?;
+    assert_eq!(rust_core::database::blacklist_status(db, 101).await?, None);
+    Ok(())
+}
+
+async fn exercise_topic_reset(telegram: &Telegram, db: &SqlitePool) -> Result<()> {
+    use rust_core::database::{self, VerificationPurpose};
+
+    telegram.set_topic_error(701, "Bad Request: TOPIC_CLOSED");
+    telegram.text(108, 110, "please reopen this topic");
+    telegram
+        .wait("reopenforumtopic", |call| call["message_thread_id"] == 701)
+        .await?;
+    telegram
+        .wait("copymessage", |call| {
+            call["from_chat_id"] == 108
+                && call["message_id"] == 110
+                && call["message_thread_id"] == 701
+        })
+        .await?;
+    assert!(database::get_user(db, 108).await?.unwrap().is_verified);
+
+    let stale = database::issue_verification(db, 108, VerificationPurpose::Admission, 300).await?;
+    assert!(database::mark_browser_verified(db, &stale).await?);
+    telegram.set_topic_error(701, "Bad Request: message thread not found");
+    let (fresh, _) = telegram.link(108, 111).await?;
+    let user = database::get_user(db, 108).await?.unwrap();
+    assert!(!user.is_verified);
+    assert_eq!(user.thread_id, None);
+    assert_ne!(fresh, stale);
+    assert_eq!(database::browser_verification(db, &stale).await?, None);
+    assert_eq!(
+        database::mapping_for_user_message(db, 108, 110).await?,
+        None
+    );
+    assert_eq!(
+        database::mapping_for_user_message(db, 108, 111).await?,
+        None
+    );
+    telegram.confirm(108, 112, &stale);
+    telegram.wait_text(108, "请使用当前 Telegram 账号").await?;
+    assert!(database::mark_browser_verified(db, &fresh).await?);
+    telegram.confirm(108, 113, &fresh);
+    telegram.wait_text(108, "验证成功").await?;
+    let replacement = database::get_user(db, 108).await?.unwrap();
+    assert!(replacement.is_verified);
+    let thread = replacement.thread_id.context("replacement topic missing")?;
+    assert_ne!(thread, 701);
+    let copied = database::mapping_for_user_message(db, 108, 111)
+        .await?
+        .unwrap();
+    assert_eq!(copied.thread_id, thread);
+
+    telegram.set_topic_error(702, "Bad Request: message thread not found");
+    for id in [120, 121] {
+        telegram.push("message", photo(109, 109, id, "album-after-delete"));
+    }
+    telegram.text(109, 122, "message behind the album in a deleted topic");
+    telegram.wait_text(109, "返回 Telegram 确认").await?;
+    let user = database::get_user(db, 109).await?.unwrap();
+    assert!(!user.is_verified);
+    assert_eq!(user.thread_id, None);
+    let code: String = sqlx::query_scalar("SELECT code FROM turnstile_sessions WHERE user_id=109")
+        .fetch_one(db)
+        .await?;
+    assert!(database::mark_browser_verified(db, &code).await?);
+    telegram.confirm(109, 123, &code);
+    telegram.wait_text(109, "验证成功").await?;
+    let album = telegram
+        .wait("copymessages", |call| {
+            call["from_chat_id"] == 109 && call["message_ids"] == json!([120, 121])
+        })
+        .await?;
+    let after_album = telegram
+        .wait("copymessage", |call| {
+            call["from_chat_id"] == 109 && call["message_id"] == 122
+        })
+        .await?;
+    assert_eq!(
+        album.input["message_thread_id"],
+        after_album.input["message_thread_id"]
+    );
+    assert_ne!(album.input["message_thread_id"], 702);
     Ok(())
 }
 
@@ -523,6 +698,12 @@ async fn exercise(telegram: &Telegram, db: &SqlitePool, origin: &str) -> Result<
             (json!(63), Value::Null)
         ]
     );
+    exercise_user_card_moderation(
+        telegram,
+        db,
+        copied.input["message_thread_id"].as_i64().unwrap(),
+    )
+    .await?;
 
     let (album, _) = telegram.link(104, 41).await?;
     for id in [42, 43] {
@@ -566,6 +747,8 @@ async fn exercise(telegram: &Telegram, db: &SqlitePool, origin: &str) -> Result<
         .await?;
     telegram.text(105, 73, "/rss_list");
     telegram.wait_text(105, "Legacy RSS").await?;
+
+    exercise_topic_reset(telegram, db).await?;
 
     let (unblock, _) = telegram.link(106, 80).await?;
     let (pending, prompt) = telegram.link(102, 31).await?;
@@ -621,6 +804,35 @@ async fn exercise(telegram: &Telegram, db: &SqlitePool, origin: &str) -> Result<
     telegram.wait_text(ADMIN, "legacy moderation item").await?;
     telegram.text(ADMIN, 101, "/panel");
     let panel = telegram.wait_text(ADMIN, "管理面板").await?;
+    telegram.click(ADMIN, "open-panel-user", &panel.output, "panel:user:101");
+    let detail = telegram.wait_text(ADMIN, "ID：101").await?.output;
+    telegram.click(ADMIN, "panel-user-ban", &detail, "usercard_ban_101");
+    telegram
+        .wait_answer("panel-user-ban", "用户已永久封禁")
+        .await?;
+    let banned = telegram
+        .wait("editmessagetext", |call| {
+            call["message_id"] == detail["message_id"] && contains(call, "text", "状态：已封禁")
+        })
+        .await?
+        .output;
+    assert_eq!(
+        banned["reply_markup"]["inline_keyboard"][0][0]["callback_data"],
+        "usercard_unban_101"
+    );
+    assert_eq!(
+        banned["reply_markup"]["inline_keyboard"][0][1]["callback_data"],
+        "panel:users:1"
+    );
+    telegram.click(ADMIN, "panel-user-unban", &banned, "usercard_unban_101");
+    telegram
+        .wait_answer("panel-user-unban", "用户已解封")
+        .await?;
+    telegram
+        .wait("editmessagetext", |call| {
+            call["message_id"] == detail["message_id"] && contains(call, "text", "状态：正常")
+        })
+        .await?;
     telegram.click(ADMIN, "open-ai", &panel.output, "panel:ai");
     let ai = telegram
         .wait("editmessagetext", |call| {
@@ -714,7 +926,6 @@ async fn shipped_bot_preserves_verification_relay_and_administration() -> Result
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(&db_path)
-                .read_only(true)
                 .busy_timeout(Duration::from_secs(5)),
         )
         .await?;

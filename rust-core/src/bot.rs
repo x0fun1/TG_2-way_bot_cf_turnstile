@@ -4,7 +4,7 @@ use crate::{
     rate_limiter::{RateLimitDecision, RateLimiter},
     turnstile,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use reqwest::Url;
 use sqlx::SqlitePool;
 use std::{
@@ -16,9 +16,10 @@ use teloxide::{
     ApiError, RequestError,
     prelude::*,
     types::{
-        CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputMedia,
-        InputMediaAnimation, InputMediaAudio, InputMediaDocument, InputMediaPhoto, InputMediaVideo,
-        MediaKind, Message, MessageId, MessageKind, ParseMode, ReplyParameters, ThreadId, UserId,
+        CallbackQuery, InlineKeyboardButton, InlineKeyboardButtonKind, InlineKeyboardMarkup,
+        InputFile, InputMedia, InputMediaAnimation, InputMediaAudio, InputMediaDocument,
+        InputMediaPhoto, InputMediaVideo, MediaKind, Message, MessageId, MessageKind, ParseMode,
+        ReplyParameters, ThreadId, UserId,
     },
 };
 use tokio::sync::watch;
@@ -60,6 +61,12 @@ struct AlbumRoute {
     thread: i64,
     side: &'static str,
 }
+
+enum TopicRoute {
+    Active(i64),
+    VerificationRequired,
+}
+
 impl State {
     pub fn new(db: SqlitePool, config: Config, bot_id: i64, verification_url: Option<Url>) -> Self {
         let limiter = RateLimiter::new(
@@ -139,9 +146,14 @@ fn is_closed_forum_topic_error(text: &str) -> bool {
 
 fn is_missing_forum_topic_error(text: &str) -> bool {
     let text = text.to_ascii_lowercase();
-    ["thread not found", "topic not found"]
-        .iter()
-        .any(|marker| text.contains(marker))
+    [
+        "thread not found",
+        "topic not found",
+        "thread_not_found",
+        "topic_not_found",
+    ]
+    .iter()
+    .any(|marker| text.contains(marker))
 }
 
 fn request_error_text(error: &anyhow::Error) -> String {
@@ -171,28 +183,41 @@ async fn recover_user_topic(
     user_id: i64,
     thread: i64,
     error: &str,
-) -> Result<Option<i64>> {
-    if !is_closed_forum_topic_error(error) && !is_missing_forum_topic_error(error) {
+) -> Result<Option<TopicRoute>> {
+    let missing = is_missing_forum_topic_error(error);
+    let closed = is_closed_forum_topic_error(error);
+    if !missing && !closed {
         return Ok(None);
     }
-    let Some(mut user) = database::get_user(&state.db, user_id).await? else {
+    if missing && database::reset_deleted_topic(&state.db, user_id, thread).await? {
+        state
+            .verification_sent
+            .lock()
+            .expect("verification lock")
+            .remove(&user_id);
+        tracing::info!(
+            user_id,
+            thread,
+            "reset verification for a missing forum topic"
+        );
+    }
+    let Some(user) = database::get_user(&state.db, user_id).await? else {
         return Ok(None);
     };
-    if let Some(current) = user.thread_id.filter(|current| *current != thread) {
-        return Ok(Some(current));
+    if state.config.verification_enabled && !user.is_verified {
+        return Ok(Some(TopicRoute::VerificationRequired));
     }
-    if is_closed_forum_topic_error(error) {
-        reopen_forum_topic(bot, ChatId(state.config.forum_group_id), thread).await?;
-        return Ok(Some(thread));
+    if let Some(current) = user.thread_id {
+        if closed && current == thread {
+            reopen_forum_topic(bot, ChatId(state.config.forum_group_id), thread).await?;
+        }
+        return Ok(Some(TopicRoute::Active(current)));
     }
-    user.thread_id = None;
+    if !user.is_verified {
+        database::set_verified(&state.db, user_id, true).await?;
+    }
     let replacement = get_or_create_thread(bot, state, &user).await?;
-    tracing::warn!(
-        user_id,
-        replacement,
-        "stored forum topic was missing; created a replacement"
-    );
-    Ok(Some(replacement))
+    Ok(Some(TopicRoute::Active(replacement)))
 }
 
 async fn build_reply_parameters(
@@ -326,7 +351,7 @@ async fn send_verification_link(
         .await?;
         let url = base.join(&format!("/verify/{code}"))?;
         let intro = match purpose {
-            VerificationPurpose::Admission => "首次联系管理员前，请先完成人机验证。".into(),
+            VerificationPurpose::Admission => "请先完成人机验证，再联系管理员。".into(),
             VerificationPurpose::Unblock => format!(
                 "您已被暂时封禁（{}）。请完成人机验证以申请解封。",
                 reason.unwrap_or("未提供原因")
@@ -348,6 +373,41 @@ async fn send_verification_link(
         .expect("verification lock")
         .insert(user, Instant::now());
     Ok(())
+}
+
+async fn hold_for_verification(
+    bot: &Bot,
+    state: &State,
+    user: i64,
+    messages: impl IntoIterator<Item = Message>,
+) -> Result<()> {
+    let now = Instant::now();
+    let ttl = Duration::from_secs(state.config.verification_timeout.max(1) as u64);
+    let overflowed = {
+        let mut pending = state.pending.lock().expect("pending lock");
+        pending.retain(|_, messages| now.saturating_duration_since(messages.created_at) < ttl);
+        let entry = pending.entry(user).or_insert_with(|| PendingMessages {
+            created_at: now,
+            messages: Vec::new(),
+            overflow_notified: false,
+        });
+        entry.messages.extend(messages);
+        entry.messages.sort_by_key(|message| message.id.0);
+        entry.messages.dedup_by_key(|message| message.id.0);
+        let overflowed = entry.messages.len() > 5;
+        entry.messages.truncate(5);
+        let notify = overflowed && !entry.overflow_notified;
+        entry.overflow_notified |= overflowed;
+        notify
+    };
+    if overflowed {
+        bot.send_message(
+            ChatId(user),
+            "验证前最多暂存 5 条消息；完成验证后，请重新发送未转发的内容。",
+        )
+        .await?;
+    }
+    send_verification_link(bot, state, user, VerificationPurpose::Admission, None).await
 }
 
 pub async fn message_handler(bot: Bot, msg: Message, state: State) -> Result<()> {
@@ -828,39 +888,14 @@ async fn handle_user_message(
             .await;
     }
     if !user.is_verified && state.config.verification_enabled {
-        let now = Instant::now();
-        let ttl = Duration::from_secs(state.config.verification_timeout.max(1) as u64);
-        let overflowed = {
-            let mut pending = state.pending.lock().expect("pending lock");
-            pending.retain(|_, messages| now.saturating_duration_since(messages.created_at) < ttl);
-            let entry = pending.entry(id).or_insert_with(|| PendingMessages {
-                created_at: now,
-                messages: Vec::new(),
-                overflow_notified: false,
-            });
-            if entry.messages.len() < 5 {
-                entry.messages.push(msg.clone());
-                false
-            } else if !entry.overflow_notified {
-                entry.overflow_notified = true;
-                true
-            } else {
-                false
-            }
-        };
-        if overflowed {
-            bot.send_message(
-                msg.chat.id,
-                "验证前最多暂存 5 条消息；完成验证后，请重新发送未转发的内容。",
-            )
-            .await?;
-        }
-        return send_verification_link(bot, state, id, VerificationPurpose::Admission, None).await;
+        return hold_for_verification(bot, state, id, [msg.clone()]).await;
     }
     if !user.is_verified {
         database::set_verified(&state.db, id, true).await?;
     }
-    let queued = forward_pending_messages(bot, state, &mut user).await;
+    let Some(queued) = forward_pending_messages(bot, state, &mut user).await? else {
+        return hold_for_verification(bot, state, id, [msg.clone()]).await;
+    };
     if queued > 0 {
         bot.send_message(
             msg.chat.id,
@@ -869,21 +904,27 @@ async fn handle_user_message(
         .await?;
         return Ok(());
     }
-    if let Err(error) = relay_user_message(bot, msg, state, &user).await {
-        tracing::warn!(%error, user_id = id, "could not relay user message; queued for retry");
-        state.pending.lock().expect("pending lock").insert(
-            id,
-            PendingMessages {
-                created_at: Instant::now(),
-                messages: vec![msg.clone()],
-                overflow_notified: false,
-            },
-        );
-        bot.send_message(
-            msg.chat.id,
-            "消息暂未送达。您下次发送消息时，机器人会重试。",
-        )
-        .await?;
+    match relay_user_message(bot, msg, state, &user).await {
+        Ok(TopicRoute::Active(_)) => {}
+        Ok(TopicRoute::VerificationRequired) => {
+            return hold_for_verification(bot, state, id, [msg.clone()]).await;
+        }
+        Err(error) => {
+            tracing::warn!(%error, user_id = id, "could not relay user message; queued for retry");
+            state.pending.lock().expect("pending lock").insert(
+                id,
+                PendingMessages {
+                    created_at: Instant::now(),
+                    messages: vec![msg.clone()],
+                    overflow_notified: false,
+                },
+            );
+            bot.send_message(
+                msg.chat.id,
+                "消息暂未送达。您下次发送消息时，机器人会重试。",
+            )
+            .await?;
+        }
     }
     Ok(())
 }
@@ -934,10 +975,11 @@ async fn confirm_verification(
         return Ok(());
     }
 
-    let queued = if let Some(mut user) = database::get_user(&state.db, user).await? {
-        forward_pending_messages(bot, state, &mut user).await
-    } else {
-        0
+    let mut user = database::get_user(&state.db, user)
+        .await?
+        .context("verified user was not found")?;
+    let Some(queued) = forward_pending_messages(bot, state, &mut user).await? else {
+        return Ok(());
     };
     let text = if queued > 0 {
         format!("验证成功！还有 {queued} 条暂存消息待发送。您下次发送消息时，机器人会重试。")
@@ -948,25 +990,33 @@ async fn confirm_verification(
     Ok(())
 }
 
-async fn forward_pending_messages(bot: &Bot, state: &State, user: &mut database::User) -> usize {
+async fn forward_pending_messages(
+    bot: &Bot,
+    state: &State,
+    user: &mut database::User,
+) -> Result<Option<usize>> {
     let Some(mut batch) = state
         .pending
         .lock()
         .expect("pending lock")
         .remove(&user.user_id)
     else {
-        return 0;
+        return Ok(Some(0));
     };
     while let Some(message) = batch.messages.first() {
         let result = match database::blacklist_status(&state.db, user.user_id).await {
-            Ok(Some(_)) => return 0,
+            Ok(Some(_)) => return Ok(Some(0)),
             Ok(None) => relay_user_message(bot, message, state, user).await,
             Err(error) => Err(error),
         };
         match result {
-            Ok(thread) => {
+            Ok(TopicRoute::Active(thread)) => {
                 user.thread_id = Some(thread);
                 batch.messages.remove(0);
+            }
+            Ok(TopicRoute::VerificationRequired) => {
+                hold_for_verification(bot, state, user.user_id, batch.messages).await?;
+                return Ok(None);
             }
             Err(error) => {
                 let remaining = batch.messages.len();
@@ -976,11 +1026,11 @@ async fn forward_pending_messages(bot: &Bot, state: &State, user: &mut database:
                     .lock()
                     .expect("pending lock")
                     .insert(user.user_id, batch);
-                return remaining;
+                return Ok(Some(remaining));
             }
         }
     }
-    0
+    Ok(Some(0))
 }
 
 async fn get_or_create_thread(bot: &Bot, state: &State, user: &database::User) -> Result<i64> {
@@ -993,19 +1043,27 @@ async fn get_or_create_thread(bot: &Bot, state: &State, user: &database::User) -
         .create_forum_topic(forum, name.chars().take(120).collect::<String>())
         .await?;
     let thread = topic.thread_id.0.0 as i64;
-    if let Err(error) = database::set_thread(&state.db, user.user_id, thread).await {
-        match database::get_user(&state.db, user.user_id).await {
-            Ok(Some(saved)) if saved.thread_id == Some(thread) => {
-                tracing::warn!(%error, "confirmed forum topic was stored after a database error");
+    let assigned = database::assign_thread(&state.db, user.user_id, thread).await;
+    if !matches!(assigned, Ok(true)) {
+        let current = database::get_user(&state.db, user.user_id)
+            .await
+            .map(|user| user.and_then(|user| user.thread_id));
+        if matches!(current, Ok(Some(id)) if id == thread) {
+            tracing::warn!(
+                thread,
+                "confirmed forum topic was stored after a database error"
+            );
+        } else {
+            if current.is_ok()
+                && bot
+                    .delete_forum_topic(forum, topic.thread_id)
+                    .await
+                    .is_err()
+            {
+                let _ = bot.close_forum_topic(forum, topic.thread_id).await;
             }
-            Ok(_) => {
-                let topic = ThreadId(MessageId(thread as i32));
-                if bot.delete_forum_topic(forum, topic).await.is_err() {
-                    let _ = bot.close_forum_topic(forum, topic).await;
-                }
-                return Err(error);
-            }
-            Err(_) => return Err(error),
+            assigned?;
+            return current?.context("forum topic assignment was lost");
         }
     }
     if let Err(error) = send_user_card(bot, state, user, forum, thread).await {
@@ -1038,10 +1096,7 @@ async fn send_user_card(
     let blocked = database::blacklist_status(&state.db, user.user_id)
         .await?
         .is_some();
-    let mut buttons = vec![InlineKeyboardButton::callback(
-        if blocked { "解除封禁" } else { "封禁" },
-        format!("usercard_block_{}", user.user_id),
-    )];
+    let mut buttons = vec![user_card_ban_button(user.user_id, blocked)];
     if let Some(username) = user.username.as_deref() {
         buttons.push(InlineKeyboardButton::url(
             "直接联系",
@@ -1088,8 +1143,19 @@ async fn relay_user_message(
     bot: &Bot,
     msg: &Message,
     state: &State,
-    user: &database::User,
-) -> Result<i64> {
+    mut user: &database::User,
+) -> Result<TopicRoute> {
+    let current;
+    if msg.media_group_id().is_none() {
+        wait_for_albums(state, user.user_id, "user").await;
+        current = database::get_user(&state.db, user.user_id)
+            .await?
+            .context("could not reload user after album delivery")?;
+        user = &current;
+    }
+    if state.config.verification_enabled && !user.is_verified {
+        return Ok(TopicRoute::VerificationRequired);
+    }
     let mut thread = get_or_create_thread(bot, state, user).await?;
     if let Some(group) = msg.media_group_id() {
         schedule_album(
@@ -1103,14 +1169,7 @@ async fn relay_user_message(
             },
             group.to_string(),
         );
-        return Ok(thread);
-    }
-    if wait_for_albums(state, user.user_id, "user").await
-        && let Some(current) = database::get_user(&state.db, user.user_id)
-            .await?
-            .and_then(|user| user.thread_id)
-    {
-        thread = current;
+        return Ok(TopicRoute::Active(thread));
     }
     let forum = ChatId(state.config.forum_group_id);
     if let Some(existing) =
@@ -1120,7 +1179,7 @@ async fn relay_user_message(
             existing.user_id == user.user_id,
             "message endpoint already belongs to another user"
         );
-        return Ok(thread);
+        return Ok(TopicRoute::Active(thread));
     }
     let reply = build_reply_parameters(msg, state, user.user_id, "user").await?;
     let mut copied = copy_message_with_reply_fallback(
@@ -1134,19 +1193,21 @@ async fn relay_user_message(
     .await;
     if let Err(error) = &copied {
         let error_text = request_error_text(error);
-        if let Some(recovered) =
-            recover_user_topic(bot, state, user.user_id, thread, &error_text).await?
-        {
-            thread = recovered;
-            copied = copy_message_with_reply_fallback(
-                bot,
-                msg.chat.id,
-                msg.id,
-                forum,
-                Some(ThreadId(MessageId(thread as i32))),
-                build_reply_parameters(msg, state, user.user_id, "user").await?,
-            )
-            .await;
+        match recover_user_topic(bot, state, user.user_id, thread, &error_text).await? {
+            Some(TopicRoute::Active(recovered)) => {
+                thread = recovered;
+                copied = copy_message_with_reply_fallback(
+                    bot,
+                    msg.chat.id,
+                    msg.id,
+                    forum,
+                    Some(ThreadId(MessageId(thread as i32))),
+                    build_reply_parameters(msg, state, user.user_id, "user").await?,
+                )
+                .await;
+            }
+            Some(TopicRoute::VerificationRequired) => return Ok(TopicRoute::VerificationRequired),
+            None => {}
         }
     }
     let copied = copied.map_err(|error| anyhow::anyhow!(error))?;
@@ -1175,7 +1236,7 @@ async fn relay_user_message(
     {
         tracing::warn!(%error, "knowledge-base automatic reply failed");
     }
-    Ok(thread)
+    Ok(TopicRoute::Active(thread))
 }
 
 // Keep Telegram's original Markdown syntax for existing knowledge-base entries.
@@ -1475,37 +1536,14 @@ async fn panel_callback(
         .and_then(|s| s.parse::<i64>().ok())
     {
         if let Some(user) = database::get_user(&state.db, id).await? {
-            let blocked = database::blacklist_status(&state.db, id).await?;
+            let blocked = database::blacklist_status(&state.db, id).await?.is_some();
             let keyboard = InlineKeyboardMarkup::new(vec![vec![
-                InlineKeyboardButton::callback(
-                    if blocked.is_some() {
-                        "解除封禁"
-                    } else {
-                        "封禁"
-                    },
-                    format!("usercard_block_{id}"),
-                ),
+                user_card_ban_button(id, blocked),
                 InlineKeyboardButton::callback("返回用户列表", "panel:users:1"),
             ]]);
-            bot.send_message(
-                chat,
-                format!(
-                    "用户：{}{}\nID：{}\n用户名：{}\n状态：{}",
-                    user.first_name,
-                    user.last_name.map(|n| format!(" {n}")).unwrap_or_default(),
-                    user.user_id,
-                    user.username
-                        .map(|n| format!("@{n}"))
-                        .unwrap_or_else(|| "未设置".into()),
-                    if blocked.is_some() {
-                        "已封禁"
-                    } else {
-                        "正常"
-                    }
-                ),
-            )
-            .reply_markup(keyboard)
-            .await?;
+            bot.send_message(chat, panel_user_text(&user, blocked))
+                .reply_markup(keyboard)
+                .await?;
         }
     } else if data == "panel:autoreply" {
         let enabled = database::autoreply_enabled(&state.db).await?;
@@ -1594,6 +1632,23 @@ async fn panel_callback(
         bot.send_message(chat,format!("网络测试服务器：{count}\n授权用户：{users}\n命令：/ping、/nexttrace、/adduser、/rmuser、/addserver、/rmserver、/install_nexttrace。\n添加服务器可按提示逐项发送，或使用 /addserver 名称|主机|端口|用户名|密码。" )).reply_markup(InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback("返回","panel:menu")]])).await?;
     }
     Ok(true)
+}
+
+fn panel_user_text(user: &database::User, blocked: bool) -> String {
+    format!(
+        "用户：{}{}\nID：{}\n用户名：{}\n状态：{}",
+        user.first_name,
+        user.last_name
+            .as_deref()
+            .map(|n| format!(" {n}"))
+            .unwrap_or_default(),
+        user.user_id,
+        user.username
+            .as_deref()
+            .map(|n| format!("@{n}"))
+            .unwrap_or_else(|| "未设置".into()),
+        if blocked { "已封禁" } else { "正常" }
+    )
 }
 
 async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i64) -> Result<()> {
@@ -2041,7 +2096,7 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
     Ok(())
 }
 
-async fn wait_for_albums(state: &State, user_id: i64, side: &'static str) -> bool {
+async fn wait_for_albums(state: &State, user_id: i64, side: &'static str) {
     let latest = state
         .albums
         .lock()
@@ -2051,9 +2106,6 @@ async fn wait_for_albums(state: &State, user_id: i64, side: &'static str) -> boo
         .cloned();
     if let Some(mut latest) = latest {
         let _ = latest.changed().await;
-        true
-    } else {
-        false
     }
 }
 
@@ -2111,7 +2163,9 @@ fn schedule_album(bot: &Bot, state: &State, msg: &Message, route: AlbumRoute, gr
             };
             tokio::time::sleep(wait).await;
         };
-        relay_album(&bot, &state, messages, route).await;
+        if let Err(error) = relay_album(&bot, &state, messages, route).await {
+            tracing::warn!(%error, user_id = route.user_id, "could not relay album");
+        }
         let mut buffers = state.albums.lock().expect("album buffer lock");
         if buffers
             .tails
@@ -2124,7 +2178,12 @@ fn schedule_album(bot: &Bot, state: &State, msg: &Message, route: AlbumRoute, gr
     });
 }
 
-async fn relay_album(bot: &Bot, state: &State, mut messages: Vec<Message>, route: AlbumRoute) {
+async fn relay_album(
+    bot: &Bot,
+    state: &State,
+    mut messages: Vec<Message>,
+    route: AlbumRoute,
+) -> Result<()> {
     let AlbumRoute {
         user_id,
         mut thread,
@@ -2132,22 +2191,19 @@ async fn relay_album(bot: &Bot, state: &State, mut messages: Vec<Message>, route
     } = route;
     messages.sort_by_key(|message| message.id.0);
     if side == "user" {
-        match database::blacklist_status(&state.db, user_id).await {
-            Ok(None) => {}
-            Ok(Some(_)) => return,
-            Err(error) => {
-                tracing::warn!(%error, "could not check album sender status");
-                return;
-            }
+        if database::blacklist_status(&state.db, user_id)
+            .await?
+            .is_some()
+        {
+            return Ok(());
         }
-        match database::get_user(&state.db, user_id).await {
-            Ok(Some(user)) => thread = user.thread_id.unwrap_or(thread),
-            Ok(None) => return,
-            Err(error) => {
-                tracing::error!(%error, "could not resolve album topic");
-                return;
-            }
+        let Some(user) = database::get_user(&state.db, user_id).await? else {
+            return Ok(());
+        };
+        if state.config.verification_enabled && !user.is_verified {
+            return hold_for_verification(bot, state, user_id, messages).await;
         }
+        thread = get_or_create_thread(bot, state, &user).await?;
     }
     let source_chat = messages[0].chat.id;
     let target = if side == "user" {
@@ -2162,13 +2218,7 @@ async fn relay_album(bot: &Bot, state: &State, mut messages: Vec<Message>, route
         } else {
             database::mapping_for_admin_message(&state.db, source_chat.0, message.id.0).await
         };
-        match mapping {
-            Ok(mapping) => existing.push(mapping),
-            Err(error) => {
-                tracing::error!(%error, "could not check album idempotency");
-                return;
-            }
-        }
+        existing.push(mapping?);
     }
     if existing.iter().any(Option::is_some) {
         if existing.iter().all(|mapping| {
@@ -2176,22 +2226,12 @@ async fn relay_album(bot: &Bot, state: &State, mut messages: Vec<Message>, route
                 .as_ref()
                 .is_some_and(|mapping| mapping.user_id == user_id)
         }) {
-            return;
+            return Ok(());
         }
-        tracing::error!(
-            user_id,
-            "album has only a partial or conflicting message mapping; refusing to duplicate it"
-        );
-        return;
+        anyhow::bail!("album has only a partial or conflicting message mapping");
     }
 
-    let reply = match build_reply_parameters(&messages[0], state, user_id, side).await {
-        Ok(reply) => reply,
-        Err(error) => {
-            tracing::warn!(%error, "could not resolve album reply context");
-            return;
-        }
-    };
+    let reply = build_reply_parameters(&messages[0], state, user_id, side).await?;
     let mut copied = None;
     if let Some(reply) = reply {
         let media = messages
@@ -2232,25 +2272,21 @@ async fn relay_album(bot: &Bot, state: &State, mut messages: Vec<Message>, route
             if side == "user"
                 && let Err(error) = &result
             {
-                match recover_user_topic(bot, state, user_id, thread, &error.to_string()).await {
-                    Ok(Some(recovered)) => {
+                match recover_user_topic(bot, state, user_id, thread, &error.to_string()).await? {
+                    Some(TopicRoute::Active(recovered)) => {
                         thread = recovered;
                         result = bot
                             .copy_messages(target, source_chat, ids)
                             .message_thread_id(ThreadId(MessageId(thread as i32)))
                             .await;
                     }
-                    Ok(None) => {}
-                    Err(error) => tracing::warn!(%error, "could not recover album topic"),
+                    Some(TopicRoute::VerificationRequired) => {
+                        return hold_for_verification(bot, state, user_id, messages).await;
+                    }
+                    None => {}
                 }
             }
-            match result {
-                Ok(copied) => copied,
-                Err(error) => {
-                    tracing::warn!(%error, "album copy failed");
-                    return;
-                }
-            }
+            result?
         }
     };
     if copied.len() != messages.len() {
@@ -2262,7 +2298,7 @@ async fn relay_album(bot: &Bot, state: &State, mut messages: Vec<Message>, route
         for id in copied {
             let _ = bot.delete_message(target, id).await;
         }
-        return;
+        return Ok(());
     }
     let mappings = if side == "user" {
         messages
@@ -2306,6 +2342,135 @@ async fn relay_album(bot: &Bot, state: &State, mut messages: Vec<Message>, route
             }
         }
     }
+    Ok(())
+}
+
+fn user_card_ban_button(user: i64, blocked: bool) -> InlineKeyboardButton {
+    let (label, action) = if blocked {
+        ("解封", "unban")
+    } else {
+        ("封禁", "ban")
+    };
+    InlineKeyboardButton::callback(label, format!("usercard_{action}_{user}"))
+}
+
+fn user_card_ban_action(data: &str) -> Option<(i64, Option<bool>)> {
+    let (action, user) = data.strip_prefix("usercard_")?.split_once('_')?;
+    let blocked = match action {
+        "ban" => Some(true),
+        "unban" => Some(false),
+        "block" => None, // Old cards used the same callback for both labels.
+        _ => return None,
+    };
+    Some((user.parse().ok()?, blocked))
+}
+
+async fn user_card_ban_callback(
+    bot: &Bot,
+    q: &CallbackQuery,
+    state: &State,
+    target: i64,
+    requested: Option<bool>,
+) -> Result<()> {
+    let admin = q.from.id.0 as i64;
+    if !state.config.admin_ids.contains(&admin) {
+        bot.answer_callback_query(q.id.clone())
+            .text("只有管理员可以执行此操作。")
+            .show_alert(true)
+            .await?;
+        return Ok(());
+    }
+    let Some((message, markup)) = q
+        .regular_message()
+        .and_then(|message| message.reply_markup().map(|markup| (message, markup)))
+    else {
+        bot.answer_callback_query(q.id.clone())
+            .text("用户卡片已失效，请重新打开用户详情。")
+            .show_alert(true)
+            .await?;
+        return Ok(());
+    };
+
+    let requested = requested.or_else(|| {
+        let clicked = q.data.as_deref()?;
+        markup
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .find_map(|button| match &button.kind {
+                InlineKeyboardButtonKind::CallbackData(data) if data == clicked => {
+                    match button.text.as_str() {
+                        "封禁" => Some(true),
+                        "解除封禁" | "解封" => Some(false),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })
+    });
+    let changed = if let Some(blocked) = requested {
+        database::set_card_blacklist(&state.db, target, admin, blocked).await?
+    } else {
+        false
+    };
+    let blocked = database::blacklist_status(&state.db, target)
+        .await?
+        .is_some();
+    let mut updated_markup = markup.clone();
+    let mut in_panel = false;
+    for button in updated_markup.inline_keyboard.iter_mut().flatten() {
+        if let InlineKeyboardButtonKind::CallbackData(data) = &button.kind {
+            if user_card_ban_action(data).is_some_and(|(id, _)| id == target) {
+                *button = user_card_ban_button(target, blocked);
+            } else if data == "panel:users:1" {
+                in_panel = true;
+            }
+        }
+    }
+
+    let edited = if in_panel && let Some(user) = database::get_user(&state.db, target).await? {
+        bot.edit_message_text(message.chat.id, message.id, panel_user_text(&user, blocked))
+            .reply_markup(updated_markup)
+            .await
+    } else {
+        bot.edit_message_reply_markup(message.chat.id, message.id)
+            .reply_markup(updated_markup)
+            .await
+    };
+    let mut answer = bot.answer_callback_query(q.id.clone());
+    if let Err(error) = edited
+        && !matches!(error, RequestError::Api(ApiError::MessageNotModified))
+    {
+        tracing::warn!(%error, target, "could not refresh user card");
+        answer = answer
+            .text("按钮刷新失败，请在管理面板重新打开用户详情查看状态。")
+            .show_alert(true);
+    } else {
+        answer = answer.text(match (requested, changed, blocked) {
+            (None, _, _) => "按钮已更新，请点击新版按钮。",
+            (Some(true), true, _) => "用户已永久封禁。",
+            (Some(false), true, _) => "用户已解封。",
+            (_, _, true) => "该用户当前已封禁。",
+            (_, _, false) => "该用户当前已解封。",
+        });
+    }
+    let answered = answer.await;
+    if let Some(blocked) = requested
+        && changed
+    {
+        let _ = bot
+            .send_message(
+                ChatId(target),
+                if blocked {
+                    "管理员已永久封禁您的账号。"
+                } else {
+                    "管理员已解除对您的封禁。"
+                },
+            )
+            .await;
+    }
+    answered?;
+    Ok(())
 }
 
 pub async fn callback_handler(bot: Bot, q: CallbackQuery, state: State) -> Result<()> {
@@ -2320,37 +2485,8 @@ pub async fn callback_handler(bot: Bot, q: CallbackQuery, state: State) -> Resul
         panel_callback(&bot, &q, &state, q.from.id.0 as i64, data).await?;
         return Ok(());
     }
-    if let Some(target) = data
-        .strip_prefix("usercard_block_")
-        .and_then(|s| s.parse::<i64>().ok())
-    {
-        let admin = q.from.id.0 as i64;
-        if !state.config.admin_ids.contains(&admin) {
-            bot.answer_callback_query(q.id)
-                .text("只有管理员可以执行此操作。")
-                .show_alert(true)
-                .await?;
-            return Ok(());
-        }
-        if database::blacklist_status(&state.db, target)
-            .await?
-            .is_some()
-        {
-            database::unblacklist(&state.db, target).await?;
-            let _ = bot
-                .send_message(ChatId(target), "管理员已解除对您的封禁。")
-                .await;
-            bot.answer_callback_query(q.id).text("用户已解封。").await?;
-        } else {
-            database::blacklist(&state.db, target, "用户信息卡片快捷封禁", admin, true).await?;
-            let _ = bot
-                .send_message(ChatId(target), "管理员已永久封禁您的账号。")
-                .await;
-            bot.answer_callback_query(q.id)
-                .text("用户已永久封禁。")
-                .await?;
-        }
-        return Ok(());
+    if let Some((target, requested)) = user_card_ban_action(data) {
+        return user_card_ban_callback(&bot, &q, &state, target, requested).await;
     }
     if ["v:", "verify:", "unblock_"]
         .iter()
