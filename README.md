@@ -32,7 +32,13 @@ Compose 使用 `x0fun1/tg-2way-bot:latest`。SQLite 数据库默认保存在 `./
 
 ## 配置 Cloudflare Turnstile
 
-在 Cloudflare 的 Turnstile 组件中添加验证页的主机名，例如 `verify.example.com`。然后在部署目录的 `.env` 填入同一个组件的配置。 [Cloudflare 组件管理](https://developers.cloudflare.com/turnstile/get-started/widget-management/dashboard/)
+以下以 `example.com` 为域名、`verify.example.com` 为验证主机名。部署时替换成自己的域名。若使用 Cloudflare Tunnel，先将自己的域名接入 Cloudflare。
+
+### 设置验证组件
+
+在 Cloudflare 控制台打开 **Turnstile**。首次配置时用 **Add widget** 新建组件，选择 **Managed**，填入 `verify.example.com`。使用已有组件时，在 **Settings → Hostname Management** 中添加 `verify.example.com`。主机名字段只填写域名。 [Cloudflare 组件管理](https://developers.cloudflare.com/turnstile/get-started/widget-management/dashboard/)
+
+将该组件的 Site Key 和 Secret Key 填入部署目录的 `.env`，并设置验证页的公网地址。
 
 | 环境变量 | 填写内容 |
 | --- | --- |
@@ -40,7 +46,26 @@ Compose 使用 `x0fun1/tg-2way-bot:latest`。SQLite 数据库默认保存在 `./
 | `TURNSTILE_SITE_KEY` | 组件的 Site Key，用于加载网页验证。 |
 | `TURNSTILE_SECRET_KEY` | 同一组件的 Secret Key，用于服务端核验。 |
 
-通过 HTTPS 反向代理或 Cloudflare Tunnel，将公网地址下的 `/verify/` 请求连同完整路径转发到机器人。Compose 默认将验证服务映射到宿主机的 `127.0.0.1:8080`。例如宿主机运行 Caddy 时，可以这样配置。
+### 添加 Cloudflare Tunnel 路由
+
+在 Cloudflare 控制台打开 **Networking → Tunnels**，选中已连接的隧道。在 **Routes → Add route → Published application** 中填写以下配置。 [Cloudflare Tunnel 部署指南](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/get-started/create-remote-tunnel/#2a-publish-an-application)
+
+| 字段 | 填写内容 |
+| --- | --- |
+| 子域名 | `verify` |
+| 域 | `example.com` |
+| 路径 | `^/verify/`，覆盖验证链接及 `/verify/style.css`、`/verify/widget.js` |
+| Service URL | `http://127.0.0.1:8080`，适用于 `cloudflared` 使用机器人所在宿主机的网络且采用默认端口映射 |
+
+如果 Compose 的映射是 `127.0.0.1:8082:8080`，使用宿主机网络的 `cloudflared` 应连接 `http://127.0.0.1:8082`。映射右侧的 `8080` 是容器端口，对应 `TURNSTILE_LISTEN_ADDR=0.0.0.0:8080`。
+
+如果 `cloudflared` 运行在独立的 Docker 容器中，让它和机器人加入同一个 Docker 网络，Service URL 填 `http://TG-Antiharassment-Bot:8080`。
+
+保存路由后，确认隧道状态为 **Healthy**，并在 **DNS → Records** 检查 `verify` 是否已指向该隧道。隧道会保留完整的 `/verify/` 请求路径。
+
+### 使用已有 HTTPS 反向代理
+
+如果部署已有 HTTPS 反向代理，将 `verify.example.com` 的 DNS 指向该代理，并使用 Compose 映射的宿主机端口转发完整的 `/verify/` 请求。以运行在宿主机上的 Caddy 和默认端口映射为例。
 
 ```caddyfile
 verify.example.com {
@@ -48,9 +73,16 @@ verify.example.com {
 }
 ```
 
-如果 Compose 中的映射为 `127.0.0.1:8082:8080`，宿主机上的代理应连接 `127.0.0.1:8082`。`TURNSTILE_LISTEN_ADDR` 对应映射右侧的容器端口，设为 `0.0.0.0:8080`。
+### 检查验证页
 
-启动后，用一个新 Telegram 账号向机器人发消息。点击「开始验证」，完成网页验证后点「返回 Telegram 确认」。机器人核对发起验证的账号，再转发最多 5 条暂存消息。验证链接的默认有效期为 300 秒，可用 `VERIFICATION_TIMEOUT` 设置。
+按上面的 Compose 命令启动或更新机器人，再从 Docker 宿主机检查验证服务。使用自定义宿主机端口时，替换第一条命令中的 `8080`。
+
+```bash
+curl -I http://127.0.0.1:8080/verify/style.css
+curl -I https://verify.example.com/verify/style.css
+```
+
+两个地址都返回 `200` 后，用一个新 Telegram 账号向机器人发消息。点击「开始验证」，完成网页验证后点「返回 Telegram 确认」。机器人核对发起验证的账号，再转发最多 5 条暂存消息。验证链接的默认有效期为 300 秒，可用 `VERIFICATION_TIMEOUT` 设置。
 
 ## 收发消息与管理
 
