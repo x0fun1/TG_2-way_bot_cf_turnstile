@@ -54,28 +54,11 @@ async fn initialize(db: &SqlitePool) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_users_verified ON users(is_verified)",
         "CREATE INDEX IF NOT EXISTS idx_users_blacklisted ON users(is_blacklisted)",
         "CREATE INDEX IF NOT EXISTS idx_users_thread ON users(thread_id)",
-        "CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, thread_id INTEGER, content TEXT, media_type TEXT, media_file_id TEXT, direction TEXT NOT NULL, is_forwarded INTEGER DEFAULT 0, reply_to_message_id INTEGER, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE)",
-        "CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id)",
-        "CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id)",
-        "CREATE INDEX IF NOT EXISTS idx_messages_direction ON messages(direction)",
-        "CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at)",
         "CREATE TABLE IF NOT EXISTS message_mappings (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, user_chat_id INTEGER NOT NULL, user_message_id INTEGER NOT NULL, admin_chat_id INTEGER NOT NULL, admin_message_id INTEGER NOT NULL, thread_id INTEGER NOT NULL, origin_side TEXT NOT NULL CHECK (origin_side IN ('user', 'admin')), created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE (user_chat_id, user_message_id), UNIQUE (admin_chat_id, admin_message_id), FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE)",
         "CREATE INDEX IF NOT EXISTS idx_message_mappings_user ON message_mappings(user_id)",
         "CREATE INDEX IF NOT EXISTS idx_message_mappings_thread ON message_mappings(thread_id)",
         "CREATE TABLE IF NOT EXISTS blacklist (user_id INTEGER PRIMARY KEY, reason TEXT NOT NULL, blocked_by INTEGER NOT NULL, blocked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, permanent INTEGER DEFAULT 0, FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE)",
         "CREATE INDEX IF NOT EXISTS idx_blacklist_blocked_at ON blacklist(blocked_at)",
-        "CREATE TABLE IF NOT EXISTS admins (user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT, added_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, added_by INTEGER, is_active INTEGER DEFAULT 1, permissions TEXT DEFAULT 'all')",
-        "CREATE INDEX IF NOT EXISTS idx_admins_active ON admins(is_active)",
-        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, description TEXT, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
-        "CREATE TABLE IF NOT EXISTS statistics (id INTEGER PRIMARY KEY AUTOINCREMENT, stat_date DATE NOT NULL, total_users INTEGER DEFAULT 0, active_users INTEGER DEFAULT 0, messages_sent INTEGER DEFAULT 0, messages_received INTEGER DEFAULT 0, verifications_passed INTEGER DEFAULT 0, verifications_failed INTEGER DEFAULT 0, users_blocked INTEGER DEFAULT 0, users_unblocked INTEGER DEFAULT 0, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(stat_date))",
-        "CREATE INDEX IF NOT EXISTS idx_statistics_date ON statistics(stat_date)",
-        "CREATE TABLE IF NOT EXISTS filtered_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, message_id INTEGER NOT NULL, content TEXT, reason TEXT, media_type TEXT, media_file_id TEXT, filtered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE)",
-        "CREATE INDEX IF NOT EXISTS idx_filtered_messages_user_id ON filtered_messages(user_id)",
-        "CREATE TABLE IF NOT EXISTS knowledge_base (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, content TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
-        "CREATE INDEX IF NOT EXISTS idx_knowledge_base_title ON knowledge_base(title)",
-        "CREATE TABLE IF NOT EXISTS exemptions (user_id INTEGER PRIMARY KEY, is_permanent INTEGER DEFAULT 0, expires_at TIMESTAMP, exempted_by INTEGER NOT NULL, reason TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE)",
-        "CREATE INDEX IF NOT EXISTS idx_exemptions_expires ON exemptions(expires_at)",
-        "CREATE INDEX IF NOT EXISTS idx_exemptions_permanent ON exemptions(is_permanent)",
     ];
     for statement in schema {
         sqlx::query(statement).execute(db).await?;
@@ -106,47 +89,6 @@ async fn initialize(db: &SqlitePool) -> Result<()> {
             .execute(db)
             .await?;
     }
-    for (key, value, description) in [
-        ("bot_version", "1.0.0", "机器人当前版本"),
-        (
-            "welcome_message",
-            "欢迎使用本机器人！",
-            "新用户收到的欢迎消息",
-        ),
-        (
-            "verification_enabled",
-            "1",
-            "是否启用新用户验证 (1=是, 0=否)",
-        ),
-        ("max_message_length", "4096", "允许接收的最大消息长度"),
-        ("queue_max_size", "1000", "内部消息处理队列的最大容量"),
-        (
-            "autoreply_enabled",
-            "0",
-            "是否启用自动回复功能 (1=是, 0=否)",
-        ),
-        (
-            "ai_provider",
-            "gemini",
-            "当前使用的AI提供商 (gemini, openai)",
-        ),
-        (
-            "gemini_model_autoreply",
-            "gemini-2.5-flash",
-            "Gemini 自动回复模型",
-        ),
-        ("openai_model_autoreply", "gpt-4.1", "OpenAI 自动回复模型"),
-    ] {
-        sqlx::query("INSERT OR IGNORE INTO settings (key,value,description) VALUES (?,?,?)")
-            .bind(key)
-            .bind(value)
-            .bind(description)
-            .execute(db)
-            .await?;
-    }
-    sqlx::query("DELETE FROM settings WHERE key IN ('openai_model','gemini_model')")
-        .execute(db)
-        .await?;
     Ok(())
 }
 
@@ -406,122 +348,6 @@ pub async fn blacklist_page(
             .collect(),
         total,
     ))
-}
-pub async fn blacklist_entries(db: &SqlitePool) -> Result<Vec<(i64, String, String, bool)>> {
-    Ok(sqlx::query("SELECT b.user_id,COALESCE(u.first_name,''),COALESCE(b.reason,''),b.permanent FROM blacklist b LEFT JOIN users u ON b.user_id=u.user_id ORDER BY b.blocked_at DESC LIMIT 30").fetch_all(db).await?.iter().map(|r|(r.get(0),r.get(1),r.get(2),r.get::<i64,_>(3)!=0)).collect())
-}
-pub(crate) async fn filtered_page(
-    db: &SqlitePool,
-    requested: usize,
-) -> Result<(usize, usize, Vec<String>)> {
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM filtered_messages")
-        .fetch_one(db)
-        .await?;
-    let pages = (total as usize).div_ceil(5).max(1);
-    let page = requested.clamp(1, pages);
-    let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
-        "SELECT f.user_id, COALESCE(u.first_name,'未知用户'), f.reason,
-                COALESCE(f.content,f.media_type,'无文本'), COALESCE(f.filtered_at,'未知时间')
-         FROM filtered_messages f LEFT JOIN users u ON u.user_id=f.user_id
-         ORDER BY f.filtered_at DESC,f.id DESC LIMIT 5 OFFSET ?",
-    )
-    .bind(((page - 1) * 5) as i64)
-    .fetch_all(db)
-    .await?;
-    let messages = rows
-        .into_iter()
-        .map(|(id, name, reason, content, time)| {
-            let reason = reason.chars().take(100).collect::<String>();
-            let content = content.chars().take(100).collect::<String>();
-            format!("{name}（{id}）\n原因：{reason}\n内容：{content}\n时间：{time}")
-        })
-        .collect();
-    Ok((page, pages, messages))
-}
-
-pub async fn setting(db: &SqlitePool, key: &str) -> Result<Option<String>> {
-    Ok(sqlx::query_scalar("SELECT value FROM settings WHERE key=?")
-        .bind(key)
-        .fetch_optional(db)
-        .await?)
-}
-pub async fn set_setting(db: &SqlitePool, key: &str, value: &str, description: &str) -> Result<()> {
-    sqlx::query("INSERT INTO settings (key,value,description) VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,description=excluded.description,updated_at=CURRENT_TIMESTAMP").bind(key).bind(value).bind(description).execute(db).await?;
-    Ok(())
-}
-pub async fn autoreply_enabled(db: &SqlitePool) -> Result<bool> {
-    Ok(setting(db, "autoreply_enabled")
-        .await?
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
-}
-pub async fn knowledge_content(db: &SqlitePool) -> Result<String> {
-    let rows = sqlx::query("SELECT title,content FROM knowledge_base ORDER BY id")
-        .fetch_all(db)
-        .await?;
-    Ok(rows
-        .iter()
-        .map(|r| {
-            format!(
-                "标题：{}\n内容：{}",
-                r.get::<String, _>(0),
-                r.get::<String, _>(1)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n"))
-}
-pub async fn knowledge_list(db: &SqlitePool) -> Result<Vec<(i64, String, String)>> {
-    Ok(
-        sqlx::query("SELECT id,title,content FROM knowledge_base ORDER BY id DESC")
-            .fetch_all(db)
-            .await?
-            .iter()
-            .map(|r| (r.get(0), r.get(1), r.get(2)))
-            .collect(),
-    )
-}
-pub async fn knowledge_add(db: &SqlitePool, title: &str, content: &str) -> Result<i64> {
-    Ok(
-        sqlx::query("INSERT INTO knowledge_base (title,content) VALUES (?,?)")
-            .bind(title)
-            .bind(content)
-            .execute(db)
-            .await?
-            .last_insert_rowid(),
-    )
-}
-pub async fn knowledge_delete(db: &SqlitePool, id: i64) -> Result<bool> {
-    Ok(sqlx::query("DELETE FROM knowledge_base WHERE id=?")
-        .bind(id)
-        .execute(db)
-        .await?
-        .rows_affected()
-        > 0)
-}
-pub async fn knowledge_update(
-    db: &SqlitePool,
-    id: i64,
-    title: &str,
-    content: &str,
-) -> Result<bool> {
-    Ok(sqlx::query(
-        "UPDATE knowledge_base SET title=?,content=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",
-    )
-    .bind(title)
-    .bind(content)
-    .bind(id)
-    .execute(db)
-    .await?
-    .rows_affected()
-        > 0)
-}
-pub async fn model_name(db: &SqlitePool, provider: &str) -> Result<String> {
-    let (key, default) = if provider == "openai" {
-        ("openai_model_autoreply", "gpt-4.1")
-    } else {
-        ("gemini_model_autoreply", "gemini-2.5-flash")
-    };
-    Ok(setting(db, key).await?.unwrap_or_else(|| default.into()))
 }
 pub async fn save_mappings(db: &SqlitePool, mappings: &[Mapping]) -> Result<()> {
     if mappings.is_empty() {
@@ -823,7 +649,7 @@ mod tests {
         let _ = std::fs::remove_file(file);
     }
     #[tokio::test]
-    async fn preserves_legacy_database_schema_and_data_across_reopen() {
+    async fn preserves_user_and_message_mappings_across_reopen() {
         let file = path("compatible");
         let db = connect(&file).await.unwrap();
         let created = upsert_user(&db, 42, Some("alice"), "Alice", Some("Example"), Some("en"))
@@ -1199,11 +1025,21 @@ mod tests {
             Some((false, "legacy temporary".into()))
         );
         assert_eq!(
-            setting(&db, "autoreply_enabled").await.unwrap().as_deref(),
-            Some("false")
+            sqlx::query_scalar::<_, String>(
+                "SELECT value FROM settings WHERE key='autoreply_enabled'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            "false"
         );
         assert_eq!(
-            knowledge_list(&db).await.unwrap(),
+            sqlx::query_as::<_, (i64, String, String)>(
+                "SELECT id,title,content FROM knowledge_base"
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap(),
             vec![(1, "遗留帮助".into(), "旧数据必须可读".into())]
         );
         assert_eq!(

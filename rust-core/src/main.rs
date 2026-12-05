@@ -15,35 +15,8 @@ async fn register_commands(bot: &Bot, admin_enabled: bool) -> Result<()> {
         BotCommand::new("start", "启动机器人"),
         BotCommand::new("help", "查看帮助说明"),
         BotCommand::new("getid", "查看当前 ID"),
-        BotCommand::new("ping", "执行 Ping 测试"),
-        BotCommand::new("nexttrace", "执行路由追踪"),
-        BotCommand::new("adduser", "添加网络测试授权"),
-        BotCommand::new("rmuser", "移除网络测试授权"),
-        BotCommand::new("addserver", "添加网络测试服务器"),
-        BotCommand::new("rmserver", "删除网络测试服务器"),
-        BotCommand::new("install_nexttrace", "安装 NextTrace"),
-        BotCommand::new("rss_add", "添加 RSS 订阅"),
-        BotCommand::new("rss_remove", "删除 RSS 订阅"),
-        BotCommand::new("rss_list", "查看 RSS 订阅"),
-        BotCommand::new("rss_addkeyword", "添加 RSS 关键词"),
-        BotCommand::new("rss_removekeyword", "删除 RSS 关键词"),
-        BotCommand::new("rss_listkeywords", "查看 RSS 关键词"),
-        BotCommand::new("rss_removeallkeywords", "清空 RSS 关键词"),
-        BotCommand::new("rss_setfooter", "设置 RSS 页脚"),
-        BotCommand::new("rss_togglepreview", "切换 RSS 链接预览"),
-        BotCommand::new("rss_add_user", "添加 RSS 授权"),
-        BotCommand::new("rss_rm_user", "移除 RSS 授权"),
     ];
-    let mut group = vec![
-        BotCommand::new("getid", "查看当前群组 ID"),
-        BotCommand::new("ping", "执行 Ping 测试"),
-        BotCommand::new("nexttrace", "执行路由追踪"),
-        BotCommand::new("adduser", "添加网络测试授权"),
-        BotCommand::new("rmuser", "移除网络测试授权"),
-        BotCommand::new("addserver", "添加网络测试服务器"),
-        BotCommand::new("rmserver", "删除网络测试服务器"),
-        BotCommand::new("install_nexttrace", "安装 NextTrace"),
-    ];
+    let mut group = vec![BotCommand::new("getid", "查看当前群组 ID")];
     if admin_enabled {
         for (command, description) in [
             ("block", "拉黑用户"),
@@ -51,8 +24,6 @@ async fn register_commands(bot: &Bot, admin_enabled: bool) -> Result<()> {
             ("panel", "打开管理面板"),
             ("blacklist", "查看黑名单"),
             ("stats", "查看统计信息"),
-            ("view_filtered", "查看历史拦截记录"),
-            ("autoreply", "管理自动回复"),
         ] {
             let command = BotCommand::new(command, description);
             private.push(command.clone());
@@ -103,11 +74,6 @@ async fn main() -> Result<()> {
         config.forum_group_id != 0 && !config.admin_ids.is_empty(),
     )
     .await?;
-    rust_core::rss::start_poller(
-        bot.clone(),
-        state.rss.clone(),
-        state.rss.lock().await.interval(),
-    );
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(bot::message_handler))
         .branch(Update::filter_edited_message().endpoint(bot::edited_message_handler))

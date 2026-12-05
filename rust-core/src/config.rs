@@ -12,14 +12,6 @@ pub struct Config {
     pub max_workers: usize,
     pub queue_timeout_seconds: u64,
     pub auto_unblock_enabled: bool,
-    pub gemini_api_key: Option<String>,
-    pub gemini_base_url: Option<String>,
-    pub openai_api_key: Option<String>,
-    pub openai_base_url: String,
-    pub rss_enabled: bool,
-    pub rss_data_file: String,
-    pub rss_check_interval: u64,
-    pub rss_authorized_user_ids: Vec<i64>,
 }
 
 impl Config {
@@ -32,12 +24,6 @@ impl Config {
                 .parse()?)
         };
         let admin_ids = std::env::var("ADMIN_IDS")
-            .unwrap_or_default()
-            .split(',')
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().parse())
-            .collect::<Result<Vec<i64>, _>>()?;
-        let rss_authorized_user_ids = std::env::var("RSS_AUTHORIZED_USER_IDS")
             .unwrap_or_default()
             .split(',')
             .filter(|s| !s.trim().is_empty())
@@ -59,24 +45,6 @@ impl Config {
             auto_unblock_enabled: std::env::var("AUTO_UNBLOCK_ENABLED")
                 .unwrap_or_else(|_| "true".into())
                 .eq_ignore_ascii_case("true"),
-            gemini_api_key: std::env::var("GEMINI_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            gemini_base_url: std::env::var("GEMINI_BASE_URL")
-                .ok()
-                .filter(|s| !s.trim().is_empty()),
-            openai_api_key: std::env::var("OPENAI_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
-            openai_base_url: std::env::var("OPENAI_BASE_URL")
-                .unwrap_or_else(|_| "https://api.openai.com/v1".into()),
-            rss_enabled: std::env::var("RSS_ENABLED")
-                .unwrap_or_else(|_| "false".into())
-                .eq_ignore_ascii_case("true"),
-            rss_data_file: std::env::var("RSS_DATA_FILE")
-                .unwrap_or_else(|_| "./data/rss_subscriptions.json".into()),
-            rss_check_interval: parse_i64("RSS_CHECK_INTERVAL", 300)?.max(30) as u64,
-            rss_authorized_user_ids,
         })
     }
 }

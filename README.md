@@ -90,36 +90,16 @@ curl -I https://verify.example.com/verify/style.css
 
 | 操作 | 效果 |
 | --- | --- |
-| `/panel` | 打开管理面板，管理用户、黑名单和可选功能 |
+| `/panel` | 打开管理面板，查看用户、管理黑名单 |
 | 用户卡片上的「封禁」或「解封」 | 永久封禁或解除封禁，操作后按钮会原地切换 |
 | 在用户话题中发送 `/block` | 永久封禁该话题关联的用户 |
 | 在话题外发送 `/block <用户ID> [原因]` | 临时封禁指定用户 |
 | `/unblock <用户ID>` | 解除指定用户的封禁 |
-| `/blacklist`、`/stats`、`/view_filtered` | 查看黑名单、统计和数据库中已有的历史拦截记录 |
+| `/blacklist`、`/stats` | 查看黑名单和用户统计 |
 
 设置 `AUTO_UNBLOCK_ENABLED=true` 后，临时封禁的用户可通过 Turnstile 自助解封。永久封禁由管理员解除。删除用户话题后，机器人在该用户下次发送待转发的消息、发现话题已不存在时重置验证。启用新人验证时，会在用户重新确认后创建新话题并补发消息。关闭话题时，机器人会在遇到关闭状态时尝试重新打开。
 
 机器人默认对非管理员私聊按用户限制每分钟 30 条消息，可用 `MAX_MESSAGES_PER_MINUTE` 调整。首次超限会提示并丢弃该条消息，继续超限会永久封禁。
-
-## 可选功能
-
-### 知识库自动回复
-
-在 `/panel` 的「知识库」中查看现有条目，可用 `/kb_add 标题 | 内容` 添加、`/kb_edit ID 标题 | 内容` 编辑。在「AI 模型设置」中选择 Gemini 或 OpenAI 及对应模型，并在 `.env` 配置 `GEMINI_API_KEY` 或 `OPENAI_API_KEY`。需要自定义 API 地址时使用对应的 `GEMINI_BASE_URL` 或 `OPENAI_BASE_URL`。
-
-在「知识库自动回复」中开启功能后，机器人会在私聊文本成功转发后尝试用知识库回答，生成的回复也会发到用户话题。Turnstile 验证和消息限速独立运行。
-
-### RSS 订阅
-
-管理员可在 `/panel` 的「RSS 订阅」中启停轮询，也可在私聊使用 `/rss_enable` 或 `/rss_disable`。使用 `/rss_add_user <用户ID>` 和 `/rss_rm_user <用户ID>` 管理授权。管理员和授权用户可在私聊使用 `/rss_add <链接>`、`/rss_list`、`/rss_remove <链接或编号>` 管理订阅。订阅源支持关键词过滤，页脚和链接预览按用户设置。
-
-默认轮询间隔为 300 秒。管理员可以用 `/rss_interval <秒数>` 调整，最小为 30 秒。设置保存在 `./data/rss_settings.json`，订阅默认保存在 `./data/rss_subscriptions.json`。`RSS_ENABLED`、`RSS_CHECK_INTERVAL`、`RSS_AUTHORIZED_USER_IDS` 和 `RSS_DATA_FILE` 用于初始化尚未保存的设置。
-
-### 网络测试
-
-网络测试管理员可在私聊用 `/addserver` 按提示添加 SSH 测试服务器，用 `/adduser <用户ID>` 和 `/rmuser <用户ID>` 管理授权。管理员和授权用户可以用 `/ping` 和 `/nexttrace` 从配置好的服务器发起诊断。路由追踪需要在测试服务器上安装 NextTrace。
-
-服务保存服务器信息和授权到 `./data/network_test_config.json`。新部署以 `ADMIN_IDS` 初始化网络测试管理员名单，已有部署读取保存的名单。
 
 ## 构建与发布
 

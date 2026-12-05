@@ -6,9 +6,9 @@ use axum::{
     Router,
     body::Bytes,
     extract::{Path, State},
-    http::{StatusCode, Uri, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::post,
 };
 use serde_json::{Value, json};
 use sqlx::{
@@ -327,11 +327,6 @@ impl BotProcess {
             ("TURNSTILE_SECRET_KEY", "test-secret".into()),
             ("TURNSTILE_LISTEN_ADDR", format!("127.0.0.1:{web_port}")),
             ("MAX_MESSAGES_PER_MINUTE", "6".into()),
-            ("RSS_ENABLED", "false".into()),
-            ("GEMINI_BASE_URL", api.into()),
-            ("GEMINI_API_KEY", "fixture-gemini".into()),
-            ("OPENAI_BASE_URL", format!("{api}/v1")),
-            ("OPENAI_API_KEY", "fixture-openai".into()),
             ("RUST_LOG", "info".into()),
         ];
         let log = workdir.join("bot.log");
@@ -425,21 +420,8 @@ impl Drop for BotProcess {
     }
 }
 
-async fn seed(db_path: &FsPath, api: &str) -> Result<()> {
-    let pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(db_path)
-                .create_if_missing(true),
-        )
-        .await?;
-    sqlx::raw_sql(include_str!("fixtures/legacy_schema.sql"))
-        .execute(&pool)
-        .await?;
-    sqlx::raw_sql(include_str!("../src/turnstile/schema.sql"))
-        .execute(&pool)
-        .await?;
+async fn seed(db_path: &FsPath) -> Result<()> {
+    let pool = rust_core::database::connect(&db_path.to_string_lossy()).await?;
     for (user, purpose) in [(101, "admission"), (104, "admission"), (106, "unblock")] {
         sqlx::query("INSERT INTO users (user_id,first_name) VALUES (?,'Fixture')")
             .bind(user)
@@ -448,20 +430,14 @@ async fn seed(db_path: &FsPath, api: &str) -> Result<()> {
         sqlx::query("INSERT INTO turnstile_sessions (user_id,code,purpose,expires_at,passed) VALUES (?,?,?,unixepoch()+600,1)")
             .bind(user).bind(format!("{:032x}", rand::random::<u128>())).bind(purpose).execute(&pool).await?;
     }
-    sqlx::raw_sql("INSERT INTO users (user_id,first_name,is_verified,thread_id)
+    sqlx::raw_sql(
+        "INSERT INTO users (user_id,first_name,is_verified,thread_id)
          VALUES (105,'Legacy',1,NULL),(108,'Existing topic',1,701),(109,'Album topic',1,702);
-        INSERT INTO blacklist (user_id,reason,blocked_by) VALUES (106,'Temporary',500);
-        INSERT INTO filtered_messages (user_id,message_id,content,reason) VALUES (105,10,'legacy moderation item','archive');")
-        .execute(&pool).await?;
+        INSERT INTO blacklist (user_id,reason,blocked_by) VALUES (106,'Temporary',500);",
+    )
+    .execute(&pool)
+    .await?;
     pool.close().await;
-    let data = db_path.parent().unwrap();
-    let url = format!("{api}/feed.xml");
-    fs::write(data.join("rss_settings.json"), json!({"enabled":true,"authorized_users":[105],"data_file":"./data/rss_subscriptions.json"}).to_string())?;
-    fs::write(
-        data.join("rss_subscriptions.json"),
-        json!({"105":{"rss_feeds":{(url):{"title":"Legacy RSS","last_entry_id":"one"}}}})
-            .to_string(),
-    )?;
     Ok(())
 }
 
@@ -745,8 +721,6 @@ async fn exercise(telegram: &Telegram, db: &SqlitePool, origin: &str) -> Result<
             call["from_chat_id"] == 105 && call["message_id"] == 72
         })
         .await?;
-    telegram.text(105, 73, "/rss_list");
-    telegram.wait_text(105, "Legacy RSS").await?;
 
     exercise_topic_reset(telegram, db).await?;
 
@@ -800,10 +774,17 @@ async fn exercise(telegram: &Telegram, db: &SqlitePool, origin: &str) -> Result<
             .await?
     );
 
-    telegram.text(ADMIN, 100, "/view_filtered");
-    telegram.wait_text(ADMIN, "legacy moderation item").await?;
+    telegram.text(ADMIN, 100, "/stats");
+    telegram.wait_text(ADMIN, "机器人统计数据").await?;
     telegram.text(ADMIN, 101, "/panel");
     let panel = telegram.wait_text(ADMIN, "管理面板").await?;
+    assert_eq!(
+        panel.output["reply_markup"],
+        json!({"inline_keyboard":[[
+            {"text":"用户列表","callback_data":"panel:users:1"},
+            {"text":"黑名单","callback_data":"panel:blacklist:1"}
+        ]]})
+    );
     telegram.click(ADMIN, "open-panel-user", &panel.output, "panel:user:101");
     let detail = telegram.wait_text(ADMIN, "ID：101").await?.output;
     telegram.click(ADMIN, "panel-user-ban", &detail, "usercard_ban_101");
@@ -833,57 +814,38 @@ async fn exercise(telegram: &Telegram, db: &SqlitePool, origin: &str) -> Result<
             call["message_id"] == detail["message_id"] && contains(call, "text", "状态：正常")
         })
         .await?;
-    telegram.click(ADMIN, "open-ai", &panel.output, "panel:ai");
-    let ai = telegram
-        .wait("editmessagetext", |call| {
-            call["chat_id"] == ADMIN && contains(call, "text", "AI 模型设置")
-        })
-        .await?;
-    telegram.click(ADMIN, "list-gemini", &ai.output, "panel:ai:load:gemini");
-    let models = telegram
-        .wait("editmessagetext", |call| {
-            call["chat_id"] == ADMIN && contains(call, "text", "gemini 模型列表")
-        })
-        .await?;
-    let second = models
-        .output
-        .pointer("/reply_markup/inline_keyboard/1/0")
-        .context("second-page Gemini model missing")?;
-    assert_eq!(second["text"], "gemini-fixture-2");
-    telegram.click(
-        ADMIN,
-        "choose-model",
-        &models.output,
-        second["callback_data"].as_str().unwrap(),
-    );
-    telegram
-        .wait("editmessagetext", |call| {
-            contains(call, "text", "Gemini：gemini-fixture-2")
-        })
-        .await?;
-    assert_eq!(
-        rust_core::database::model_name(db, "gemini").await?,
-        "gemini-fixture-2"
-    );
-    telegram.click(ADMIN, "list-openai", &ai.output, "panel:ai:load:openai");
-    telegram
-        .wait("editmessagetext", |call| {
-            contains(call, "text", "openai 模型列表")
-        })
-        .await?;
-
-    telegram.text(
-        ADMIN,
-        102,
-        "/addserver \"Local fixture\" localhost 22 username placeholder",
-    );
-    telegram.wait_text(ADMIN, "测试服务器已添加").await?;
-    telegram.text(ADMIN, 103, "/rmserver");
-    let remove = telegram.wait_text(ADMIN, "请选择要删除的服务器").await?;
-    telegram.click(ADMIN, "remove-server", &remove.output, "nt:server:0");
-    telegram.wait_text(ADMIN, "测试服务器已删除").await?;
-
     let calls = &telegram.0.lock().unwrap().calls;
+    for (scope, expected) in [
+        (
+            "all_private_chats",
+            vec![
+                "start",
+                "help",
+                "getid",
+                "block",
+                "unblock",
+                "panel",
+                "blacklist",
+                "stats",
+            ],
+        ),
+        (
+            "all_group_chats",
+            vec!["getid", "block", "unblock", "panel", "blacklist", "stats"],
+        ),
+    ] {
+        let registration = calls
+            .iter()
+            .find(|call| call.method == "setmycommands" && call.input["scope"]["type"] == scope)
+            .context("command menu registration missing")?;
+        let commands: Vec<_> = registration.input["commands"]
+            .as_array()
+            .context("command menu missing")?
+            .iter()
+            .map(|command| command["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(commands, expected, "unexpected command menu for {scope}");
+    }
     assert!(
         calls
             .iter()
@@ -904,18 +866,9 @@ async fn shipped_bot_preserves_verification_relay_and_administration() -> Result
     let api = format!("http://{}", listener.local_addr()?);
     let site = Router::new()
         .route("/bot9000:smoke-fixture/{method}", post(telegram_api))
-        .route("/v1/models", get(|| async { reply_json(json!({"data":[{"id":"openai-fixture"}]})) }))
-        .route("/v1beta/models", get(|uri: Uri| async move {
-            if uri.query().is_some_and(|query| query.contains("pageToken=two")) {
-                reply_json(json!({"models":[{"name":"projects/mock/models/gemini-fixture-2"}]}))
-            } else {
-                reply_json(json!({"models":[{"name":"models/gemini-fixture-1"}],"nextPageToken":"two"}))
-            }
-        }))
-        .route("/feed.xml", get(|| async { "<rss><channel><title>Legacy RSS</title><item><guid>one</guid><title>Existing item</title></item></channel></rss>" }))
         .with_state(telegram.clone());
     let server = tokio::spawn(async move { axum::serve(listener, site).await });
-    seed(&db_path, &api).await?;
+    seed(&db_path).await?;
     let port = std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
         .port();

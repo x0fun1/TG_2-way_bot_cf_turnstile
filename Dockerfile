@@ -3,10 +3,6 @@
 FROM rust:1.100-bookworm AS builder
 WORKDIR /build
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends pkg-config libssl-dev \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY rust-core/Cargo.toml rust-core/Cargo.lock ./rust-core/
 COPY rust-core/src ./rust-core/src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
@@ -16,7 +12,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates gosu libssl3 libz1 \
+    && apt-get install -y --no-install-recommends ca-certificates gosu \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system bot \
     && useradd --system --gid bot --home-dir /app --no-create-home bot \

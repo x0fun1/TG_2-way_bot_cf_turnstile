@@ -18,7 +18,7 @@ use teloxide::{
     types::{
         CallbackQuery, InlineKeyboardButton, InlineKeyboardButtonKind, InlineKeyboardMarkup,
         InputFile, InputMedia, InputMediaAnimation, InputMediaAudio, InputMediaDocument,
-        InputMediaPhoto, InputMediaVideo, MediaKind, Message, MessageId, MessageKind, ParseMode,
+        InputMediaPhoto, InputMediaVideo, MediaKind, Message, MessageId, MessageKind,
         ReplyParameters, ThreadId, UserId,
     },
 };
@@ -34,10 +34,6 @@ pub struct State {
     verification_url: Option<Url>,
     verification_sent: Arc<Mutex<HashMap<i64, Instant>>>,
     albums: Arc<Mutex<AlbumBuffers>>,
-    pub(crate) rss_panel: Arc<Mutex<crate::rss_panel::References>>,
-    pub(crate) ai_catalogs: Arc<Mutex<HashMap<i64, crate::ai_panel::Catalog>>>,
-    pub rss: Arc<tokio::sync::Mutex<crate::rss::RssService>>,
-    pub network: Arc<tokio::sync::Mutex<crate::network_test::NetworkService>>,
     workers: Arc<tokio::sync::Semaphore>,
     queue_timeout: std::time::Duration,
 }
@@ -73,8 +69,6 @@ impl State {
             config.max_messages_per_minute,
             std::time::Duration::from_secs(60),
         );
-        let rss = crate::rss::RssService::load(&config);
-        let network = crate::network_test::NetworkService::load(&config.admin_ids);
         let workers = Arc::new(tokio::sync::Semaphore::new(config.max_workers));
         let queue_timeout = std::time::Duration::from_secs(config.queue_timeout_seconds);
         let config = Arc::new(config);
@@ -87,10 +81,6 @@ impl State {
             verification_url,
             verification_sent: Arc::new(Mutex::new(HashMap::new())),
             albums: Arc::new(Mutex::new(AlbumBuffers::default())),
-            rss_panel: Arc::new(Mutex::new(crate::rss_panel::References::default())),
-            ai_catalogs: Arc::new(Mutex::new(HashMap::new())),
-            rss: Arc::new(tokio::sync::Mutex::new(rss)),
-            network: Arc::new(tokio::sync::Mutex::new(network)),
             workers,
             queue_timeout,
         }
@@ -451,17 +441,9 @@ pub async fn message_handler(bot: Bot, msg: Message, state: State) -> Result<()>
     }
     if msg.chat.is_private() {
         handle_user_message(&bot, &msg, &state, sender).await?;
-    } else if let Some(text) = msg.text() {
-        if command == "/getid" {
-            bot.send_message(msg.chat.id, format!("群组 ID：{}", msg.chat.id.0))
-                .await?;
-        } else if !crate::network_test::handle_message(&bot, &msg, &state, id, text).await?
-            && let Some(response) =
-                crate::network_test::command(&bot, &msg, &state, id, text).await?
-            && response != "__handled__"
-        {
-            bot.send_message(msg.chat.id, response).await?;
-        }
+    } else if command == "/getid" {
+        bot.send_message(msg.chat.id, format!("群组 ID：{}", msg.chat.id.0))
+            .await?;
     }
     Ok(())
 }
@@ -494,20 +476,7 @@ fn verification_code(msg: &Message) -> Option<&str> {
 fn is_admin_command(command: &str) -> bool {
     matches!(
         command,
-        "/panel"
-            | "/stats"
-            | "/blacklist"
-            | "/autoreply"
-            | "/kb_add"
-            | "/kb_edit"
-            | "/kb_list"
-            | "/kb_delete"
-            | "/ai_provider"
-            | "/ai_model"
-            | "/ai_test"
-            | "/view_filtered"
-            | "/block"
-            | "/unblock"
+        "/panel" | "/stats" | "/blacklist" | "/block" | "/unblock"
     )
 }
 
@@ -813,64 +782,44 @@ async fn handle_user_message(
     let last = sender.last_name.as_deref();
     let username = sender.username.as_deref();
     let language = sender.language_code.as_deref();
-    if let Some(text) = msg.text() {
-        let command = message_command(msg);
-        match command {
-            "/getid" => {
-                bot.send_message(msg.chat.id, format!("您的用户 ID：{id}"))
-                    .await?;
-                return Ok(());
-            }
-            "/start" => {
-                if let Some(code) = verification_code(msg) {
-                    return confirm_verification(bot, msg, state, id, code).await;
-                }
-                let user =
-                    database::upsert_user(&state.db, id, username, first, last, language).await?;
-                let note = if !state.config.verification_enabled {
-                    ""
-                } else if user.is_verified {
-                    "\n\n你已通过人机验证。"
-                } else {
-                    "\n\n发送第一条消息后，请打开人机验证链接。"
-                };
-                bot.send_message(
-                    msg.chat.id,
-                    format!(
-                        "你好，{first}！\n\n发送消息即可联系管理员。{note}\n\n/help 查看可用命令。"
-                    ),
-                )
+    match message_command(msg) {
+        "/getid" => {
+            bot.send_message(msg.chat.id, format!("您的用户 ID：{id}"))
                 .await?;
-                return Ok(());
-            }
-            "/help" => {
-                let help = if state.config.admin_ids.contains(&id) {
-                    "管理员命令：/block、/unblock、/blacklist、/stats、/autoreply、/kb_add、/kb_list、/rss_*。用户命令：/start、/getid。"
-                } else {
-                    "用户命令：/start、/help、/getid。发送消息即可联系管理员。"
-                };
-                bot.send_message(msg.chat.id, help).await?;
-                return Ok(());
-            }
-            "/view_filtered" => {
-                bot.send_message(msg.chat.id, "只有管理员可以查看历史拦截记录。")
-                    .await?;
-                return Ok(());
-            }
-            _ => {}
-        }
-        if crate::rss::command(bot, msg, state, id, text).await? {
             return Ok(());
         }
-        if let Some(response) = crate::network_test::command(bot, msg, state, id, text).await? {
-            if response != "__handled__" {
-                bot.send_message(msg.chat.id, response).await?;
+        "/start" => {
+            if let Some(code) = verification_code(msg) {
+                return confirm_verification(bot, msg, state, id, code).await;
             }
+            let user =
+                database::upsert_user(&state.db, id, username, first, last, language).await?;
+            let note = if !state.config.verification_enabled {
+                ""
+            } else if user.is_verified {
+                "\n\n你已通过人机验证。"
+            } else {
+                "\n\n发送第一条消息后，请打开人机验证链接。"
+            };
+            bot.send_message(
+                msg.chat.id,
+                format!(
+                    "你好，{first}！\n\n发送消息即可联系管理员。{note}\n\n/help 查看可用命令。"
+                ),
+            )
+            .await?;
             return Ok(());
         }
-        if crate::network_test::handle_message(bot, msg, state, id, text).await? {
+        "/help" => {
+            let help = if state.config.admin_ids.contains(&id) {
+                "管理员命令：/panel、/block、/unblock、/blacklist、/stats。用户命令：/start、/help、/getid。"
+            } else {
+                "用户命令：/start、/help、/getid。发送消息即可联系管理员。"
+            };
+            bot.send_message(msg.chat.id, help).await?;
             return Ok(());
         }
+        _ => {}
     }
     let mut user = database::upsert_user(&state.db, id, username, first, last, language).await?;
     if let Some((permanent, reason)) = database::blacklist_status(&state.db, id).await? {
@@ -1231,151 +1180,20 @@ async fn relay_user_message(
             return Err(error);
         }
     }
-    if let Some(text) = msg.text()
-        && let Err(error) = relay_auto_reply(bot, state, &mapping, text).await
-    {
-        tracing::warn!(%error, "knowledge-base automatic reply failed");
-    }
     Ok(TopicRoute::Active(thread))
-}
-
-// Keep Telegram's original Markdown syntax for existing knowledge-base entries.
-#[allow(deprecated)]
-async fn relay_auto_reply(bot: &Bot, state: &State, original: &Mapping, text: &str) -> Result<()> {
-    let Some(answer) = crate::ai_autoreply::generate(&state.db, &state.config, text).await? else {
-        return Ok(());
-    };
-    let user_chat = ChatId(original.user_chat_id);
-    let forum = ChatId(original.admin_chat_id);
-    let reply =
-        ReplyParameters::new(MessageId(original.user_message_id)).allow_sending_without_reply();
-    let sent = match bot
-        .send_message(user_chat, &answer)
-        .parse_mode(ParseMode::Markdown)
-        .reply_parameters(reply.clone())
-        .await
-    {
-        Err(RequestError::Api(ApiError::CantParseEntities(_))) => {
-            bot.send_message(user_chat, &answer)
-                .reply_parameters(reply)
-                .await?
-        }
-        result => result?,
-    };
-
-    let admin_sent = match bot
-        .send_message(forum, sent.text().unwrap_or(&answer))
-        .entities(sent.entities().unwrap_or_default().iter().cloned())
-        .message_thread_id(ThreadId(MessageId(original.thread_id as i32)))
-        .reply_parameters(
-            ReplyParameters::new(MessageId(original.admin_message_id))
-                .allow_sending_without_reply(),
-        )
-        .await
-    {
-        Ok(message) => message,
-        Err(error) => {
-            delete_unmapped_reply(bot, user_chat, sent.id).await;
-            return Err(error.into());
-        }
-    };
-    let mappings = [Mapping {
-        user_id: original.user_id,
-        user_chat_id: user_chat.0,
-        user_message_id: sent.id.0,
-        admin_chat_id: forum.0,
-        admin_message_id: admin_sent.id.0,
-        thread_id: original.thread_id,
-        origin_side: "admin".into(),
-    }];
-    if let Err(error) = database::save_mappings(&state.db, &mappings).await
-        && !matches!(
-            database::mappings_persisted(&state.db, &mappings).await,
-            Ok(true)
-        )
-    {
-        delete_unmapped_reply(bot, user_chat, sent.id).await;
-        delete_unmapped_reply(bot, forum, admin_sent.id).await;
-        return Err(error);
-    }
-    Ok(())
-}
-
-async fn delete_unmapped_reply(bot: &Bot, chat: ChatId, message: MessageId) {
-    if let Err(error) = bot.delete_message(chat, message).await {
-        tracing::warn!(%error, chat = chat.0, message = message.0, "could not clean up an unmapped automatic reply");
-    }
 }
 
 async fn show_admin_panel(bot: &Bot, state: &State, chat: ChatId) -> Result<()> {
     let (users, blocked) = database::counts(&state.db).await?;
-    let autoreply = database::autoreply_enabled(&state.db).await?;
-    let rss = state.rss.lock().await.enabled();
-    let text = format!(
-        "管理面板\n\n用户数：{users}\n黑名单：{blocked}\n知识库自动回复：{}\nRSS：{}",
-        if autoreply { "开启" } else { "关闭" },
-        if rss { "开启" } else { "关闭" }
-    );
-    let keyboard = InlineKeyboardMarkup::new(vec![
-        vec![
-            InlineKeyboardButton::callback("用户列表", "panel:users:1"),
-            InlineKeyboardButton::callback("黑名单", "panel:blacklist:1"),
-        ],
-        vec![
-            InlineKeyboardButton::callback("知识库自动回复", "panel:autoreply"),
-            InlineKeyboardButton::callback("知识库", "panel:kb"),
-        ],
-        vec![
-            InlineKeyboardButton::callback("RSS 订阅", "panel:rss"),
-            InlineKeyboardButton::callback("网络测试", "panel:network"),
-        ],
-        vec![
-            InlineKeyboardButton::callback("AI 模型设置", "panel:ai"),
-            InlineKeyboardButton::callback("历史拦截记录", "panel:filtered:1"),
-        ],
-    ]);
+    let text = format!("管理面板\n\n用户数：{users}\n黑名单：{blocked}");
+    let keyboard = InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback("用户列表", "panel:users:1"),
+        InlineKeyboardButton::callback("黑名单", "panel:blacklist:1"),
+    ]]);
     bot.send_message(chat, text).reply_markup(keyboard).await?;
     Ok(())
 }
 
-async fn show_filtered_page(
-    bot: &Bot,
-    state: &State,
-    chat: ChatId,
-    requested: usize,
-) -> Result<()> {
-    let (page, pages, items) = database::filtered_page(&state.db, requested).await?;
-    let text = if items.is_empty() {
-        "没有历史拦截记录。".into()
-    } else {
-        format!(
-            "历史拦截记录（第 {page}/{pages} 页）\n\n{}",
-            items.join("\n\n")
-        )
-    };
-    let navigation: Vec<_> = [
-        (page > 1, "上一页", page - 1),
-        (page < pages, "下一页", page + 1),
-    ]
-    .into_iter()
-    .filter(|(visible, _, _)| *visible)
-    .map(|(_, label, target)| {
-        InlineKeyboardButton::callback(label, format!("panel:filtered:{target}"))
-    })
-    .collect();
-    let mut rows = Vec::new();
-    if !navigation.is_empty() {
-        rows.push(navigation);
-    }
-    rows.push(vec![InlineKeyboardButton::callback(
-        "返回管理面板",
-        "panel:menu",
-    )]);
-    bot.send_message(chat, text)
-        .reply_markup(InlineKeyboardMarkup::new(rows))
-        .await?;
-    Ok(())
-}
 async fn show_blacklist_page(bot: &Bot, state: &State, chat: ChatId, page: usize) -> Result<()> {
     let page = page.max(1);
     let (rows, total) = database::blacklist_page(&state.db, page, 5).await?;
@@ -1475,14 +1293,6 @@ async fn panel_callback(
             .await?;
         return Ok(true);
     }
-    if let Some(action) = data.strip_prefix("panel:rss") {
-        crate::rss_panel::callback(bot, q, state, user, action).await?;
-        return Ok(true);
-    }
-    if let Some(action) = data.strip_prefix("panel:ai") {
-        crate::ai_panel::callback(bot, q, state, user, action).await?;
-        return Ok(true);
-    }
     bot.answer_callback_query(q.id.clone()).await?;
     let chat = q
         .message
@@ -1515,11 +1325,6 @@ async fn panel_callback(
         .and_then(|s| s.parse::<usize>().ok())
     {
         show_users_page(bot, state, chat, page).await?
-    } else if let Some(page) = data
-        .strip_prefix("panel:filtered:")
-        .and_then(|s| s.parse().ok())
-    {
-        show_filtered_page(bot, state, chat, page).await?
     } else if let Some(id) = data
         .strip_prefix("panel:unblock:")
         .and_then(|s| s.parse::<i64>().ok())
@@ -1545,91 +1350,8 @@ async fn panel_callback(
                 .reply_markup(keyboard)
                 .await?;
         }
-    } else if data == "panel:autoreply" {
-        let enabled = database::autoreply_enabled(&state.db).await?;
-        let keyboard = InlineKeyboardMarkup::new(vec![
-            vec![InlineKeyboardButton::callback(
-                if enabled {
-                    "关闭自动回复"
-                } else {
-                    "开启自动回复"
-                },
-                if enabled {
-                    "panel:autoreply:off"
-                } else {
-                    "panel:autoreply:on"
-                },
-            )],
-            vec![InlineKeyboardButton::callback("知识库条目", "panel:kb")],
-            vec![InlineKeyboardButton::callback("返回", "panel:menu")],
-        ]);
-        bot.send_message(
-            chat,
-            format!(
-                "知识库自动回复当前{}。\n它只在开启且知识库有内容时调用 AI；不会审查消息。",
-                if enabled { "开启" } else { "关闭" }
-            ),
-        )
-        .reply_markup(keyboard)
-        .await?;
-    } else if data == "panel:autoreply:on" || data == "panel:autoreply:off" {
-        let enabled = data.ends_with(":on");
-        database::set_setting(
-            &state.db,
-            "autoreply_enabled",
-            if enabled { "1" } else { "0" },
-            "是否启用自动回复功能 (1=是, 0=否)",
-        )
-        .await?;
-        bot.send_message(
-            chat,
-            format!(
-                "知识库自动回复已{}。",
-                if enabled { "开启" } else { "关闭" }
-            ),
-        )
-        .await?;
-    } else if data == "panel:kb" {
-        let rows = database::knowledge_list(&state.db).await?;
-        let mut lines = vec![format!("知识库条目：{}", rows.len())];
-        let mut keyboard = Vec::new();
-        for (id, title, content) in rows.into_iter().take(20) {
-            lines.push(format!(
-                "#{id} {title}\n{}",
-                content.chars().take(160).collect::<String>()
-            ));
-            keyboard.push(vec![InlineKeyboardButton::callback(
-                format!("删除 #{id}"),
-                format!("panel:kbdelete:{id}"),
-            )]);
-        }
-        keyboard.push(vec![InlineKeyboardButton::callback(
-            "返回管理面板",
-            "panel:menu",
-        )]);
-        bot.send_message(
-            chat,
-            format!(
-                "{}\n\n使用 /kb_add 标题 | 内容 添加条目，/kb_edit ID 标题 | 内容 编辑。",
-                lines.join("\n\n")
-            ),
-        )
-        .reply_markup(InlineKeyboardMarkup::new(keyboard))
-        .await?;
-    } else if let Some(id) = data
-        .strip_prefix("panel:kbdelete:")
-        .and_then(|s| s.parse::<i64>().ok())
-    {
-        let _ = database::knowledge_delete(&state.db, id).await?;
-        bot.send_message(chat, format!("知识条目 #{id} 已删除。"))
-            .await?;
-    } else if data == "panel:network" {
-        let net = state.network.lock().await;
-        let count = net.config.servers().len();
-        let users = net.config.data["AUTHORIZED_USERS"]
-            .as_array()
-            .map_or(0, Vec::len);
-        bot.send_message(chat,format!("网络测试服务器：{count}\n授权用户：{users}\n命令：/ping、/nexttrace、/adduser、/rmuser、/addserver、/rmserver、/install_nexttrace。\n添加服务器可按提示逐项发送，或使用 /addserver 名称|主机|端口|用户名|密码。" )).reply_markup(InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback("返回","panel:menu")]])).await?;
+    } else {
+        show_admin_panel(bot, state, chat).await?;
     }
     Ok(true)
 }
@@ -1655,9 +1377,6 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
     if !state.config.admin_ids.contains(&sender) || msg.from.as_ref().is_some_and(|u| u.is_bot) {
         return Ok(());
     }
-    if message_command(msg) == "/view_filtered" {
-        return show_filtered_page(bot, state, msg.chat.id, 1).await;
-    }
     if let Some(text) = msg.text() {
         if text.starts_with("/getid") {
             bot.send_message(msg.chat.id, format!("群组 ID：{}", msg.chat.id.0))
@@ -1679,7 +1398,7 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
         if text.starts_with("/help") {
             bot.send_message(
                 msg.chat.id,
-                "可用命令：/getid、/block <用户ID> [原因]、/unblock <用户ID>、/blacklist、/stats。",
+                "可用命令：/panel、/getid、/block <用户ID> [原因]、/unblock <用户ID>、/blacklist、/stats。",
             )
             .await?;
             return Ok(());
@@ -1699,274 +1418,6 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
         }
         if text.starts_with("/blacklist") {
             show_blacklist_page(bot, state, msg.chat.id, 1).await?;
-            return Ok(());
-        }
-        if text.starts_with("/autoreply") {
-            let action = text.split_whitespace().nth(1).unwrap_or("status");
-            match action {
-                "add" => {
-                    let rest = text
-                        .split_once(char::is_whitespace)
-                        .map_or("", |(_, r)| r.trim());
-                    let entry = rest.strip_prefix("add").unwrap_or("").trim();
-                    if let Some((title, content)) = entry.split_once(char::is_whitespace) {
-                        let id = database::knowledge_add(&state.db, title.trim(), content.trim())
-                            .await?;
-                        bot.send_message(
-                            msg.chat.id,
-                            format!("已添加知识条目 #{id}：{}", title.trim()),
-                        )
-                        .await?;
-                    } else {
-                        bot.send_message(msg.chat.id, "用法：/autoreply add <标题> <内容>")
-                            .await?;
-                    }
-                }
-                "edit" => {
-                    let rest = text
-                        .split_once(char::is_whitespace)
-                        .map_or("", |(_, r)| r.trim());
-                    let mut fields = rest.splitn(4, char::is_whitespace);
-                    let _ = fields.next();
-                    let id = fields.next().and_then(|value| value.parse::<i64>().ok());
-                    let title = fields.next();
-                    let content = fields.next();
-                    if let (Some(id), Some(title), Some(content)) = (id, title, content) {
-                        let found =
-                            database::knowledge_update(&state.db, id, title.trim(), content.trim())
-                                .await?;
-                        bot.send_message(
-                            msg.chat.id,
-                            if found {
-                                "知识条目已更新。"
-                            } else {
-                                "找不到该知识条目。"
-                            },
-                        )
-                        .await?;
-                    } else {
-                        bot.send_message(msg.chat.id, "用法：/autoreply edit <ID> <标题> <内容>")
-                            .await?;
-                    }
-                }
-                "delete" => {
-                    if let Some(id) = text
-                        .split_whitespace()
-                        .nth(2)
-                        .and_then(|value| value.parse::<i64>().ok())
-                    {
-                        let found = database::knowledge_delete(&state.db, id).await?;
-                        bot.send_message(
-                            msg.chat.id,
-                            if found {
-                                "知识条目已删除。"
-                            } else {
-                                "找不到该知识条目。"
-                            },
-                        )
-                        .await?;
-                    } else {
-                        bot.send_message(msg.chat.id, "用法：/autoreply delete <ID>")
-                            .await?;
-                    }
-                }
-                "list" => {
-                    let entries = database::knowledge_list(&state.db).await?;
-                    let body = if entries.is_empty() {
-                        "知识库为空。".into()
-                    } else {
-                        entries
-                            .iter()
-                            .map(|(id, title, content)| {
-                                format!(
-                                    "#{id} {title}\n{}",
-                                    content.chars().take(180).collect::<String>()
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n\n")
-                    };
-                    bot.send_message(msg.chat.id, body).await?;
-                }
-                "on" | "开启" => {
-                    database::set_setting(
-                        &state.db,
-                        "autoreply_enabled",
-                        "1",
-                        "是否启用自动回复功能 (1=是, 0=否)",
-                    )
-                    .await?;
-                    bot.send_message(
-                        msg.chat.id,
-                        "知识库自动回复已开启。仅处理私聊文本，不参与反垃圾审核。",
-                    )
-                    .await?;
-                }
-                "off" | "关闭" => {
-                    database::set_setting(
-                        &state.db,
-                        "autoreply_enabled",
-                        "0",
-                        "是否启用自动回复功能 (1=是, 0=否)",
-                    )
-                    .await?;
-                    bot.send_message(msg.chat.id, "知识库自动回复已关闭。")
-                        .await?;
-                }
-                _ => {
-                    let enabled = database::autoreply_enabled(&state.db).await?;
-                    bot.send_message(msg.chat.id,format!("知识库自动回复当前{}。\n命令：/autoreply on|off|add|edit|delete|list\n/kb_add 标题 | 内容\n/kb_list\n/kb_delete ID\n/ai_provider gemini|openai\n/ai_model 模型名\n/ai_test",if enabled{"开启"}else{"关闭"})).await?;
-                }
-            }
-            return Ok(());
-        }
-        if text.starts_with("/kb_add") {
-            if let Some((title, content)) = text
-                .strip_prefix("/kb_add")
-                .unwrap_or("")
-                .trim()
-                .split_once('|')
-            {
-                let id = database::knowledge_add(&state.db, title.trim(), content.trim()).await?;
-                bot.send_message(msg.chat.id, format!("知识条目 #{id} 已添加。"))
-                    .await?;
-            } else {
-                bot.send_message(msg.chat.id, "用法：/kb_add 标题 | 内容")
-                    .await?;
-            }
-            return Ok(());
-        }
-        if text.starts_with("/kb_edit") {
-            let rest = text.strip_prefix("/kb_edit").unwrap_or("").trim();
-            let (id, body) = rest.split_once(' ').unwrap_or(("", ""));
-            if let (Ok(id), Some((title, content))) =
-                (id.parse::<i64>(), body.trim().split_once('|'))
-            {
-                let found =
-                    database::knowledge_update(&state.db, id, title.trim(), content.trim()).await?;
-                bot.send_message(
-                    msg.chat.id,
-                    if found {
-                        "知识条目已更新。"
-                    } else {
-                        "找不到该知识条目。"
-                    },
-                )
-                .await?;
-            } else {
-                bot.send_message(msg.chat.id, "用法：/kb_edit ID 标题 | 内容")
-                    .await?;
-            }
-            return Ok(());
-        }
-        if text.starts_with("/kb_list") {
-            let entries = database::knowledge_list(&state.db).await?;
-            let body = if entries.is_empty() {
-                "知识库为空。".into()
-            } else {
-                entries
-                    .iter()
-                    .map(|(id, title, content)| {
-                        format!(
-                            "#{id} {title}\n{}",
-                            content.chars().take(180).collect::<String>()
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            };
-            bot.send_message(msg.chat.id, body).await?;
-            return Ok(());
-        }
-        if text.starts_with("/kb_delete") {
-            if let Some(id) = text
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse::<i64>().ok())
-            {
-                let found = database::knowledge_delete(&state.db, id).await?;
-                bot.send_message(
-                    msg.chat.id,
-                    if found {
-                        "知识条目已删除。"
-                    } else {
-                        "找不到该知识条目。"
-                    },
-                )
-                .await?;
-            } else {
-                bot.send_message(msg.chat.id, "用法：/kb_delete ID").await?;
-            }
-            return Ok(());
-        }
-        if text.starts_with("/ai_provider") {
-            let provider = text.split_whitespace().nth(1).unwrap_or("");
-            if provider == "gemini" || provider == "openai" {
-                database::set_setting(
-                    &state.db,
-                    "ai_provider",
-                    provider,
-                    "当前使用的AI提供商 (gemini, openai)",
-                )
-                .await?;
-                bot.send_message(msg.chat.id, format!("自动回复提供商已设为 {provider}。"))
-                    .await?;
-            } else {
-                bot.send_message(msg.chat.id, "用法：/ai_provider gemini|openai")
-                    .await?;
-            }
-            return Ok(());
-        }
-        if text.starts_with("/ai_model") {
-            let Some(model) = text.split_whitespace().nth(1) else {
-                bot.send_message(msg.chat.id, "用法：/ai_model <模型名>")
-                    .await?;
-                return Ok(());
-            };
-            let provider = database::setting(&state.db, "ai_provider")
-                .await?
-                .unwrap_or_else(|| "gemini".into());
-            let key = if provider == "openai" {
-                "openai_model_autoreply"
-            } else {
-                "gemini_model_autoreply"
-            };
-            database::set_setting(&state.db, key, model, "自动回复模型").await?;
-            bot.send_message(
-                msg.chat.id,
-                format!("{provider} 自动回复模型已设为 {model}。"),
-            )
-            .await?;
-            return Ok(());
-        }
-        if text.starts_with("/ai_test") {
-            let provider = database::setting(&state.db, "ai_provider")
-                .await?
-                .unwrap_or_else(|| "gemini".into());
-            let answer = crate::ai_autoreply::test_connection(&state.config, &provider).await;
-            bot.send_message(
-                msg.chat.id,
-                match answer {
-                    Ok(()) => format!("{provider} API 连接成功。"),
-                    Err(e) => format!("API 连接失败：{e}"),
-                },
-            )
-            .await?;
-            return Ok(());
-        }
-        if let Some(response) = crate::network_test::command(bot, msg, state, sender, text).await? {
-            if response != "__handled__" {
-                bot.send_message(msg.chat.id, response).await?;
-            }
-            return Ok(());
-        }
-        if crate::network_test::handle_message(bot, msg, state, sender, text).await? {
-            return Ok(());
-        }
-        if msg.chat.is_private()
-            && text.starts_with("/rss")
-            && crate::rss::command(bot, msg, state, sender, text).await?
-        {
             return Ok(());
         }
         if text.starts_with("/block") {
@@ -2477,10 +1928,6 @@ pub async fn callback_handler(bot: Bot, q: CallbackQuery, state: State) -> Resul
     let Some(data) = q.data.as_deref() else {
         return Ok(());
     };
-    if data.starts_with("nt:") {
-        crate::network_test::callback(&bot, &q, &state).await?;
-        return Ok(());
-    }
     if data.starts_with("panel:") {
         panel_callback(&bot, &q, &state, q.from.id.0 as i64, data).await?;
         return Ok(());
@@ -2488,14 +1935,15 @@ pub async fn callback_handler(bot: Bot, q: CallbackQuery, state: State) -> Resul
     if let Some((target, requested)) = user_card_ban_action(data) {
         return user_card_ban_callback(&bot, &q, &state, target, requested).await;
     }
-    if ["v:", "verify:", "unblock_"]
+    let text = if ["v:", "verify:", "unblock_"]
         .iter()
         .any(|prefix| data.starts_with(prefix))
     {
-        bot.answer_callback_query(q.id)
-            .text("旧验证按钮已失效，请回到私聊重新发送消息。")
-            .await?;
-    }
+        "旧验证按钮已失效，请回到私聊重新发送消息。"
+    } else {
+        "此按钮已失效，请发送 /help 查看当前功能。"
+    };
+    bot.answer_callback_query(q.id).text(text).await?;
     Ok(())
 }
 
