@@ -337,7 +337,12 @@ impl BotProcess {
                 use std::os::unix::fs::PermissionsExt;
                 fs::set_permissions(&data, fs::Permissions::from_mode(0o777))?;
                 // The fixture and the bot container write the same database under different UIDs.
-                fs::set_permissions(&fixture_db, fs::Permissions::from_mode(0o666))?;
+                for name in ["bot.db", "bot.db-wal", "bot.db-shm"] {
+                    let file = data.join(name);
+                    if file.exists() {
+                        fs::set_permissions(file, fs::Permissions::from_mode(0o666))?;
+                    }
+                }
             }
             let name = format!("telegram-smoke-{:016x}", rand::random::<u64>());
             let mut command = Command::new("docker");
@@ -873,7 +878,6 @@ async fn shipped_bot_preserves_verification_relay_and_administration() -> Result
         .local_addr()?
         .port();
     let image = std::env::var("RUST_SMOKE_IMAGE").ok();
-    let bot = BotProcess::launch(fixture.path(), &api, port, image.as_deref())?;
     let db = SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -882,6 +886,11 @@ async fn shipped_bot_preserves_verification_relay_and_administration() -> Result
                 .busy_timeout(Duration::from_secs(5)),
         )
         .await?;
+    // Keep the observer's WAL files open before launch sets shared fixture permissions.
+    sqlx::query("SELECT COUNT(*) FROM users")
+        .fetch_one(&db)
+        .await?;
+    let bot = BotProcess::launch(fixture.path(), &api, port, image.as_deref())?;
     let result = exercise(&telegram, &db, &format!("http://127.0.0.1:{port}")).await;
     db.close().await;
     if result.is_ok() {
