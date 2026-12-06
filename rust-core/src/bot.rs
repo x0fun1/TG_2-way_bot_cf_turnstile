@@ -2018,14 +2018,25 @@ mod tests {
 
         #[test]
         fn command_suffixes_are_not_moderation_commands(suffix in "[a-z]{1,20}") {
-            for command in ["/block", "/unblock", "/panel", "/blacklist", "/stats"] {
-                let mut message = test_message();
-                let MessageKind::Common(common) = &mut message.kind else { unreachable!() };
-                common.media_kind = MediaKind::Text(teloxide::types::MediaText {
-                    text: format!("{command}{suffix}"), entities: Vec::new(), link_preview_options: None,
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let state = test_state();
+                    state.db.close().await;
+                    for command in ["/block", "/unblock", "/panel", "/blacklist", "/stats"] {
+                        let message: Message = serde_json::from_value(serde_json::json!({
+                            "message_id": 1, "date": 1,
+                            "chat": {"id": -100, "type": "supergroup", "title": "Fixture", "is_forum": true},
+                            "from": {"id": 999, "is_bot": false, "first_name": "Admin"},
+                            "text": format!("{command}{suffix} 123"),
+                        })).unwrap();
+                        // With no topic, an ordinary message must cause neither database nor API actions.
+                        // The closed pool makes any accidental moderation dispatch fail immediately.
+                        assert!(message_handler(Bot::new("fixture"), message, state.clone()).await.is_ok());
+                    }
                 });
-                prop_assert!(!is_admin_command(message_command(&message)));
-            }
         }
     }
 

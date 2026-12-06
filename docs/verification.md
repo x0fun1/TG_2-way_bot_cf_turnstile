@@ -54,7 +54,7 @@ cargo test --manifest-path rust-core/Cargo.toml --release --locked --lib benchma
 | `855dec0` 保存失败后的副本 | 未提交映射清理目标侧副本，已保存但提交回执丢失时保留副本 | `mapping_failures_remove_only_uncommitted_copies`，通过 SQL 触发器注入写入错误 |
 | `855dec0` 引用回退 | 引用失败时先去掉引用文本，再去掉回复，保持目标消息直到最后一次尝试 | `reply_fallback_preserves_destination_until_the_final_attempt`、原有引用单元测试 |
 | `855dec0` 相册与编辑 | 保持合法媒体组合、待发消息顺序、编辑只替换相同会话的同一消息，保留字幕和视频元数据 | 相册组合属性、`buffered_album_edits_match_both_chat_and_message`、媒体编辑属性、容器收发与编辑回归 |
-| 本轮新发现 | 大页码饱和、读取时丢弃过期暂存批次、启动时修复旧封禁标记 | 分页属性、过期消息回归、`legacy_blacklist_flags_are_reconciled` |
+| 本轮新发现 | 大页码饱和、读取时丢弃过期暂存批次、启动时修复旧封禁标记、`/blockfoo` 等命令后缀不触发管理操作 | 分页属性、过期消息回归、`legacy_blacklist_flags_are_reconciled`、通过实际消息入口执行的 `command_suffixes_are_not_moderation_commands` |
 
 `0b01153` 的 AI 解封题目、`fdff3f9` 的 RSS 按钮、`788792d` 的 AI 过滤，以及 `6ea7ff7`、`f0f24e6` 的 OpenAI 接口迁移，所涉及的实现均已移除。过滤历史入口和旧做题界面也已移除。
 
