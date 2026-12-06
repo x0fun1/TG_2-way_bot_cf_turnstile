@@ -1,7 +1,9 @@
 use anyhow::Result;
 use sqlx::{
-    Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    QueryBuilder, Row, Sqlite, SqlitePool,
+    sqlite::{
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
+    },
 };
 use std::path::Path;
 
@@ -37,6 +39,8 @@ pub async fn connect(path: &str) -> Result<SqlitePool> {
         .filename(path)
         .create_if_missing(true)
         .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Full)
         .busy_timeout(std::time::Duration::from_secs(5));
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -89,6 +93,11 @@ async fn initialize(db: &SqlitePool) -> Result<()> {
             .execute(db)
             .await?;
     }
+    sqlx::query(
+        "UPDATE users SET is_blacklisted=EXISTS (SELECT 1 FROM blacklist b WHERE b.user_id=users.user_id)
+         WHERE COALESCE(is_blacklisted,-1)<>EXISTS (SELECT 1 FROM blacklist b WHERE b.user_id=users.user_id)",
+    )
+    .execute(db).await?;
     Ok(())
 }
 
@@ -100,11 +109,21 @@ pub async fn upsert_user(
     last_name: Option<&str>,
     language: Option<&str>,
 ) -> Result<User> {
-    sqlx::query("INSERT INTO users (user_id,username,first_name,last_name,language_code,last_active) VALUES (?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,first_name=excluded.first_name,last_name=excluded.last_name,language_code=excluded.language_code,last_active=CURRENT_TIMESTAMP")
-        .bind(user_id).bind(username).bind(first_name).bind(last_name).bind(language).execute(db).await?;
-    get_user(db, user_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("user disappeared after upsert"))
+    let row = sqlx::query(
+        "INSERT INTO users (user_id,username,first_name,last_name,language_code,last_active)
+         VALUES (?,?,?,?,?,CURRENT_TIMESTAMP) ON CONFLICT(user_id) DO UPDATE SET
+         username=excluded.username,first_name=excluded.first_name,last_name=excluded.last_name,
+         language_code=excluded.language_code,last_active=CURRENT_TIMESTAMP
+         RETURNING user_id,first_name,username,last_name,is_verified,thread_id",
+    )
+    .bind(user_id)
+    .bind(username)
+    .bind(first_name)
+    .bind(last_name)
+    .bind(language)
+    .fetch_one(db)
+    .await?;
+    Ok(user_from_row(row))
 }
 pub async fn get_user(db: &SqlitePool, id: i64) -> Result<Option<User>> {
     Ok(sqlx::query(
@@ -113,14 +132,18 @@ pub async fn get_user(db: &SqlitePool, id: i64) -> Result<Option<User>> {
     .bind(id)
     .fetch_optional(db)
     .await?
-    .map(|r| User {
+    .map(user_from_row))
+}
+
+fn user_from_row(r: SqliteRow) -> User {
+    User {
         user_id: r.get(0),
         first_name: r.get(1),
         username: r.get(2),
-        last_name:r.get(3),
+        last_name: r.get(3),
         is_verified: r.get::<i64, _>(4) != 0,
         thread_id: r.get(5),
-    }))
+    }
 }
 pub async fn set_verified(db: &SqlitePool, id: i64, value: bool) -> Result<()> {
     sqlx::query("UPDATE users SET is_verified=? WHERE user_id=?")
@@ -293,13 +316,18 @@ async fn remove_blacklist(db: &SqlitePool, id: i64, only_if_blocked: bool) -> Re
     Ok(changed)
 }
 pub async fn counts(db: &SqlitePool) -> Result<(i64, i64)> {
-    let users = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
-        .fetch_one(db)
-        .await?;
-    let blocked = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM blacklist")
-        .fetch_one(db)
-        .await?;
-    Ok((users, blocked))
+    Ok(
+        sqlx::query_as("SELECT (SELECT COUNT(*) FROM users),(SELECT COUNT(*) FROM blacklist)")
+            .fetch_one(db)
+            .await?,
+    )
+}
+
+fn page_offset(page: usize, per_page: i64) -> Result<i64> {
+    anyhow::ensure!(per_page > 0, "per_page must be positive");
+    Ok(i64::try_from(page.saturating_sub(1))
+        .unwrap_or(i64::MAX)
+        .saturating_mul(per_page))
 }
 pub async fn users_page(
     db: &SqlitePool,
@@ -309,7 +337,7 @@ pub async fn users_page(
     let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM users")
         .fetch_one(db)
         .await?;
-    let rows=sqlx::query("SELECT user_id,first_name,username,is_blacklisted,message_count FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?").bind(per_page).bind((page.saturating_sub(1) as i64)*per_page).fetch_all(db).await?;
+    let rows=sqlx::query("SELECT user_id,first_name,username,is_blacklisted,message_count FROM users ORDER BY created_at DESC LIMIT ? OFFSET ?").bind(per_page).bind(page_offset(page, per_page)?).fetch_all(db).await?;
     Ok((
         rows.iter()
             .map(|r| {
@@ -333,7 +361,7 @@ pub async fn blacklist_page(
     let total = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM blacklist")
         .fetch_one(db)
         .await?;
-    let rows=sqlx::query("SELECT b.user_id,COALESCE(u.first_name,''),u.username,b.reason,b.permanent FROM blacklist b LEFT JOIN users u ON b.user_id=u.user_id ORDER BY b.blocked_at DESC LIMIT ? OFFSET ?").bind(per_page).bind((page.saturating_sub(1) as i64)*per_page).fetch_all(db).await?;
+    let rows=sqlx::query("SELECT b.user_id,COALESCE(u.first_name,''),u.username,b.reason,b.permanent FROM blacklist b LEFT JOIN users u ON b.user_id=u.user_id ORDER BY b.blocked_at DESC LIMIT ? OFFSET ?").bind(per_page).bind(page_offset(page, per_page)?).fetch_all(db).await?;
     Ok((
         rows.iter()
             .map(|r| {
@@ -353,49 +381,42 @@ pub async fn save_mappings(db: &SqlitePool, mappings: &[Mapping]) -> Result<()> 
     if mappings.is_empty() {
         return Ok(());
     }
+    anyhow::ensure!(
+        mappings
+            .iter()
+            .all(|m| matches!(m.origin_side.as_str(), "user" | "admin")),
+        "origin_side must be either 'user' or 'admin'"
+    );
     let mut tx = db.begin().await?;
-    for m in mappings {
-        anyhow::ensure!(
-            matches!(m.origin_side.as_str(), "user" | "admin"),
-            "origin_side must be either 'user' or 'admin'"
+    // 896 parameters per statement, including on SQLite builds with a 999 limit.
+    for batch in mappings.chunks(128) {
+        let mut query = QueryBuilder::<Sqlite>::new(
+            "WITH incoming (user_id,user_chat_id,user_message_id,admin_chat_id,admin_message_id,thread_id,origin_side) AS (",
         );
-        sqlx::query(
-            "INSERT INTO message_mappings
+        query.push_values(batch, |mut row, m| {
+            row.push_bind(m.user_id)
+                .push_bind(m.user_chat_id)
+                .push_bind(m.user_message_id)
+                .push_bind(m.admin_chat_id)
+                .push_bind(m.admin_message_id)
+                .push_bind(m.thread_id)
+                .push_bind(&m.origin_side);
+        });
+        query.push(
+            ") INSERT INTO message_mappings
              (user_id,user_chat_id,user_message_id,admin_chat_id,admin_message_id,thread_id,origin_side)
-             SELECT ?,?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM users WHERE user_id=? AND thread_id=?)
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(m.user_id)
-        .bind(m.user_chat_id)
-        .bind(m.user_message_id)
-        .bind(m.admin_chat_id)
-        .bind(m.admin_message_id)
-        .bind(m.thread_id)
-        .bind(&m.origin_side)
-        .bind(m.user_id)
-        .bind(m.thread_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    for expected in mappings {
-        let user = sqlx::query_as::<_, (i64, i64, i32, i64, i32, i64, String)>(
-            "SELECT user_id,user_chat_id,user_message_id,admin_chat_id,admin_message_id,thread_id,origin_side FROM message_mappings WHERE user_chat_id=? AND user_message_id=?",
-        )
-        .bind(expected.user_chat_id)
-        .bind(expected.user_message_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(mapping_from_tuple);
-        let admin = sqlx::query_as::<_, (i64, i64, i32, i64, i32, i64, String)>(
-            "SELECT user_id,user_chat_id,user_message_id,admin_chat_id,admin_message_id,thread_id,origin_side FROM message_mappings WHERE admin_chat_id=? AND admin_message_id=?",
-        )
-        .bind(expected.admin_chat_id)
-        .bind(expected.admin_message_id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(mapping_from_tuple);
+             SELECT i.* FROM incoming i JOIN users u ON u.user_id=i.user_id AND u.thread_id=i.thread_id
+             WHERE true
+             ON CONFLICT(user_chat_id,user_message_id) DO UPDATE SET user_id=excluded.user_id
+             WHERE message_mappings.user_id=excluded.user_id
+               AND message_mappings.admin_chat_id=excluded.admin_chat_id
+               AND message_mappings.admin_message_id=excluded.admin_message_id
+               AND message_mappings.thread_id=excluded.thread_id
+               AND message_mappings.origin_side=excluded.origin_side",
+        );
+        let saved = query.build().execute(&mut *tx).await?;
         anyhow::ensure!(
-            user.as_ref() == Some(expected) && admin.as_ref() == Some(expected),
+            saved.rows_affected() == batch.len() as u64,
             "topic assignment changed or message endpoint is associated with a different mapping"
         );
     }
@@ -407,10 +428,8 @@ pub async fn mappings_persisted(db: &SqlitePool, mappings: &[Mapping]) -> Result
     for expected in mappings {
         let user =
             mapping_for_user_message(db, expected.user_chat_id, expected.user_message_id).await?;
-        let admin =
-            mapping_for_admin_message(db, expected.admin_chat_id, expected.admin_message_id)
-                .await?;
-        if user.as_ref() != Some(expected) || admin.as_ref() != Some(expected) {
+        // The opposite endpoint is covered by its UNIQUE constraint.
+        if user.as_ref() != Some(expected) {
             return Ok(false);
         }
     }
@@ -452,20 +471,14 @@ async fn mapping(
     let sql = format!(
         "SELECT user_id,user_chat_id,user_message_id,admin_chat_id,admin_message_id,thread_id,origin_side FROM message_mappings WHERE {chat_col}=? AND {msg_col}=?"
     );
-    Ok(sqlx::query(&sql)
-        .bind(chat)
-        .bind(msg)
-        .fetch_optional(db)
-        .await?
-        .map(|r| Mapping {
-            user_id: r.get(0),
-            user_chat_id: r.get(1),
-            user_message_id: r.get(2),
-            admin_chat_id: r.get(3),
-            admin_message_id: r.get(4),
-            thread_id: r.get(5),
-            origin_side: r.get(6),
-        }))
+    Ok(
+        sqlx::query_as::<_, (i64, i64, i32, i64, i32, i64, String)>(&sql)
+            .bind(chat)
+            .bind(msg)
+            .fetch_optional(db)
+            .await?
+            .map(mapping_from_tuple),
+    )
 }
 pub async fn user_for_thread(db: &SqlitePool, thread: i64) -> Result<Option<User>> {
     Ok(sqlx::query(
@@ -474,14 +487,7 @@ pub async fn user_for_thread(db: &SqlitePool, thread: i64) -> Result<Option<User
     .bind(thread)
     .fetch_optional(db)
     .await?
-    .map(|r| User {
-        user_id: r.get(0),
-        first_name: r.get(1),
-        username: r.get(2),
-        last_name:r.get(3),
-        is_verified: r.get::<i64, _>(4) != 0,
-        thread_id: r.get(5),
-    }))
+    .map(user_from_row))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerificationPurpose {
@@ -608,6 +614,9 @@ pub async fn finish_verification(
 }
 
 #[cfg(test)]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     fn path(label: &str) -> String {
@@ -618,6 +627,21 @@ mod tests {
             ))
             .to_string_lossy()
             .into_owned()
+    }
+    #[tokio::test]
+    async fn out_of_range_pages_are_empty() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = connect(directory.path().join("pages.db").to_str().unwrap())
+            .await
+            .unwrap();
+        upsert_user(&db, 1, None, "Example", None, None)
+            .await
+            .unwrap();
+        for page in [usize::MAX, i64::MAX as usize / 5 + 2] {
+            assert!(users_page(&db, page, 5).await.unwrap().0.is_empty());
+            assert!(blacklist_page(&db, page, 5).await.unwrap().0.is_empty());
+        }
+        db.close().await;
     }
     #[tokio::test]
     async fn rate_limit_ban_matches_legacy_permanent_blacklist_state() {

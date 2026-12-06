@@ -1,6 +1,7 @@
 use crate::{
     config::Config,
     database::{self, Mapping, VerificationPurpose},
+    expiring_map::ExpiringMap,
     rate_limiter::{RateLimitDecision, RateLimiter},
     turnstile,
 };
@@ -30,9 +31,9 @@ pub struct State {
     pub config: Arc<Config>,
     pub bot_id: i64,
     pub limiter: Arc<Mutex<RateLimiter>>,
-    pending: Arc<Mutex<HashMap<i64, PendingMessages>>>,
+    pending: Arc<Mutex<ExpiringMap<PendingMessages>>>,
     verification_url: Option<Url>,
-    verification_sent: Arc<Mutex<HashMap<i64, Instant>>>,
+    verification_sent: Arc<Mutex<ExpiringMap<()>>>,
     albums: Arc<Mutex<AlbumBuffers>>,
     workers: Arc<tokio::sync::Semaphore>,
     queue_timeout: std::time::Duration,
@@ -41,6 +42,19 @@ struct PendingMessages {
     created_at: Instant,
     messages: Vec<Message>,
     overflow_notified: bool,
+}
+
+impl PendingMessages {
+    fn extend(&mut self, messages: impl IntoIterator<Item = Message>) -> bool {
+        self.messages.extend(messages);
+        self.messages.sort_by_key(|message| message.id.0);
+        self.messages.dedup_by_key(|message| message.id.0);
+        let overflowed = self.messages.len() > 5;
+        self.messages.truncate(5);
+        let notify = overflowed && !self.overflow_notified;
+        self.overflow_notified |= overflowed;
+        notify
+    }
 }
 #[derive(Default)]
 struct AlbumBuffers {
@@ -71,15 +85,18 @@ impl State {
         );
         let workers = Arc::new(tokio::sync::Semaphore::new(config.max_workers));
         let queue_timeout = std::time::Duration::from_secs(config.queue_timeout_seconds);
+        let pending = ExpiringMap::new(Duration::from_secs(
+            config.verification_timeout.max(1) as u64
+        ));
         let config = Arc::new(config);
         Self {
             db,
             config,
             bot_id,
             limiter: Arc::new(Mutex::new(limiter)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            pending: Arc::new(Mutex::new(pending)),
             verification_url,
-            verification_sent: Arc::new(Mutex::new(HashMap::new())),
+            verification_sent: Arc::new(Mutex::new(ExpiringMap::new(Duration::from_secs(10)))),
             albums: Arc::new(Mutex::new(AlbumBuffers::default())),
             workers,
             queue_timeout,
@@ -184,7 +201,7 @@ async fn recover_user_topic(
             .verification_sent
             .lock()
             .expect("verification lock")
-            .remove(&user_id);
+            .remove(user_id, Instant::now());
         tracing::info!(
             user_id,
             thread,
@@ -324,9 +341,12 @@ async fn send_verification_link(
     reason: Option<&str>,
 ) -> Result<()> {
     let recently_sent = {
-        let mut sent = state.verification_sent.lock().expect("verification lock");
-        sent.retain(|_, last| last.elapsed() < Duration::from_secs(10));
-        sent.contains_key(&user)
+        state
+            .verification_sent
+            .lock()
+            .expect("verification lock")
+            .get_mut(user, Instant::now())
+            .is_some()
     };
     if recently_sent {
         return Ok(());
@@ -361,7 +381,7 @@ async fn send_verification_link(
         .verification_sent
         .lock()
         .expect("verification lock")
-        .insert(user, Instant::now());
+        .insert(user, Instant::now(), ());
     Ok(())
 }
 
@@ -372,23 +392,14 @@ async fn hold_for_verification(
     messages: impl IntoIterator<Item = Message>,
 ) -> Result<()> {
     let now = Instant::now();
-    let ttl = Duration::from_secs(state.config.verification_timeout.max(1) as u64);
     let overflowed = {
         let mut pending = state.pending.lock().expect("pending lock");
-        pending.retain(|_, messages| now.saturating_duration_since(messages.created_at) < ttl);
-        let entry = pending.entry(user).or_insert_with(|| PendingMessages {
+        let entry = pending.get_or_insert_with(user, now, || PendingMessages {
             created_at: now,
             messages: Vec::new(),
             overflow_notified: false,
         });
-        entry.messages.extend(messages);
-        entry.messages.sort_by_key(|message| message.id.0);
-        entry.messages.dedup_by_key(|message| message.id.0);
-        let overflowed = entry.messages.len() > 5;
-        entry.messages.truncate(5);
-        let notify = overflowed && !entry.overflow_notified;
-        entry.overflow_notified |= overflowed;
-        notify
+        entry.extend(messages)
     };
     if overflowed {
         bot.send_message(
@@ -570,7 +581,7 @@ pub async fn edited_message_handler(bot: Bot, msg: Message, state: State) -> Res
             database::mapping_for_user_message(&state.db, msg.chat.id.0, msg.id.0).await?
         else {
             let mut pending = state.pending.lock().expect("pending lock");
-            if let Some(batch) = pending.get_mut(&msg.chat.id.0)
+            if let Some(batch) = pending.get_mut(msg.chat.id.0, Instant::now())
                 && let Some(original) = batch
                     .messages
                     .iter_mut()
@@ -860,10 +871,12 @@ async fn handle_user_message(
         }
         Err(error) => {
             tracing::warn!(%error, user_id = id, "could not relay user message; queued for retry");
+            let created_at = Instant::now();
             state.pending.lock().expect("pending lock").insert(
                 id,
+                created_at,
                 PendingMessages {
-                    created_at: Instant::now(),
+                    created_at,
                     messages: vec![msg.clone()],
                     overflow_notified: false,
                 },
@@ -913,9 +926,13 @@ async fn confirm_verification(
         .verification_sent
         .lock()
         .expect("verification lock")
-        .remove(&user);
+        .remove(user, Instant::now());
     if purpose == VerificationPurpose::Unblock {
-        state.pending.lock().expect("pending lock").remove(&user);
+        state
+            .pending
+            .lock()
+            .expect("pending lock")
+            .remove(user, Instant::now());
         bot.send_message(
             msg.chat.id,
             "自助解封成功！请重新发送您要联系管理员的消息。",
@@ -948,7 +965,7 @@ async fn forward_pending_messages(
         .pending
         .lock()
         .expect("pending lock")
-        .remove(&user.user_id)
+        .remove(user.user_id, Instant::now())
     else {
         return Ok(Some(0));
     };
@@ -970,11 +987,11 @@ async fn forward_pending_messages(
             Err(error) => {
                 let remaining = batch.messages.len();
                 tracing::warn!(%error, user_id = user.user_id, "could not relay queued messages");
-                state
-                    .pending
-                    .lock()
-                    .expect("pending lock")
-                    .insert(user.user_id, batch);
+                state.pending.lock().expect("pending lock").insert(
+                    user.user_id,
+                    batch.created_at,
+                    batch,
+                );
                 return Ok(Some(remaining));
             }
         }
@@ -1169,18 +1186,30 @@ async fn relay_user_message(
         thread_id: thread,
         origin_side: "user".into(),
     };
-    if let Err(error) = database::save_mappings(&state.db, std::slice::from_ref(&mapping)).await {
-        if matches!(
-            database::mappings_persisted(&state.db, std::slice::from_ref(&mapping)).await,
-            Ok(true)
-        ) {
-            tracing::warn!(%error, "mapping commit acknowledgement was lost; verified saved mapping");
+    persist_copies(bot, state, &[mapping]).await?;
+    Ok(TopicRoute::Active(thread))
+}
+
+async fn persist_copies(bot: &Bot, state: &State, mappings: &[Mapping]) -> Result<()> {
+    if let Err(error) = database::save_mappings(&state.db, mappings).await {
+        if database::mappings_persisted(&state.db, mappings)
+            .await
+            .unwrap_or(false)
+        {
+            tracing::warn!(%error, "mapping commit acknowledgement was lost; verified saved mappings");
         } else {
-            let _ = bot.delete_message(forum, copied).await;
+            for mapping in mappings {
+                let (chat, message) = if mapping.origin_side == "user" {
+                    (mapping.admin_chat_id, mapping.admin_message_id)
+                } else {
+                    (mapping.user_chat_id, mapping.user_message_id)
+                };
+                let _ = bot.delete_message(ChatId(chat), MessageId(message)).await;
+            }
             return Err(error);
         }
     }
-    Ok(TopicRoute::Active(thread))
+    Ok(())
 }
 
 async fn show_admin_panel(bot: &Bot, state: &State, chat: ChatId) -> Result<()> {
@@ -1211,26 +1240,7 @@ async fn show_blacklist_page(bot: &Bot, state: &State, chat: ChatId, page: usize
             format!("panel:unblock:{id}"),
         )]);
     }
-    let mut nav = Vec::new();
-    if page > 1 {
-        nav.push(InlineKeyboardButton::callback(
-            "上一页",
-            format!("panel:blacklist:{}", page - 1),
-        ));
-    }
-    if page < pages {
-        nav.push(InlineKeyboardButton::callback(
-            "下一页",
-            format!("panel:blacklist:{}", page + 1),
-        ));
-    }
-    if !nav.is_empty() {
-        keyboard.push(nav)
-    }
-    keyboard.push(vec![InlineKeyboardButton::callback(
-        "返回管理面板",
-        "panel:menu",
-    )]);
+    add_page_navigation(&mut keyboard, "blacklist", page, pages);
     bot.send_message(chat, lines.join("\n\n"))
         .reply_markup(InlineKeyboardMarkup::new(keyboard))
         .await?;
@@ -1253,17 +1263,30 @@ async fn show_users_page(bot: &Bot, state: &State, chat: ChatId, page: usize) ->
             format!("panel:user:{id}"),
         )]);
     }
+    add_page_navigation(&mut keyboard, "users", page, pages);
+    bot.send_message(chat, lines.join("\n\n"))
+        .reply_markup(InlineKeyboardMarkup::new(keyboard))
+        .await?;
+    Ok(())
+}
+
+fn add_page_navigation(
+    keyboard: &mut Vec<Vec<InlineKeyboardButton>>,
+    list: &str,
+    page: usize,
+    pages: usize,
+) {
     let mut nav = Vec::new();
     if page > 1 {
         nav.push(InlineKeyboardButton::callback(
             "上一页",
-            format!("panel:users:{}", page - 1),
+            format!("panel:{list}:{}", page - 1),
         ));
     }
     if page < pages {
         nav.push(InlineKeyboardButton::callback(
             "下一页",
-            format!("panel:users:{}", page + 1),
+            format!("panel:{list}:{}", page + 1),
         ));
     }
     if !nav.is_empty() {
@@ -1273,10 +1296,6 @@ async fn show_users_page(bot: &Bot, state: &State, chat: ChatId, page: usize) ->
         "返回管理面板",
         "panel:menu",
     )]);
-    bot.send_message(chat, lines.join("\n\n"))
-        .reply_markup(InlineKeyboardMarkup::new(keyboard))
-        .await?;
-    Ok(())
 }
 
 async fn panel_callback(
@@ -1377,13 +1396,14 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
     if !state.config.admin_ids.contains(&sender) || msg.from.as_ref().is_some_and(|u| u.is_bot) {
         return Ok(());
     }
+    let command = message_command(msg);
     if let Some(text) = msg.text() {
-        if text.starts_with("/getid") {
+        if command == "/getid" {
             bot.send_message(msg.chat.id, format!("群组 ID：{}", msg.chat.id.0))
                 .await?;
             return Ok(());
         }
-        if text.starts_with("/start") {
+        if command == "/start" {
             bot.send_message(
                 msg.chat.id,
                 "机器人正在运行。管理员命令：/help、/panel、/block、/unblock、/stats、/blacklist。",
@@ -1391,11 +1411,11 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
             .await?;
             return Ok(());
         }
-        if text.starts_with("/panel") {
+        if command == "/panel" {
             show_admin_panel(bot, state, msg.chat.id).await?;
             return Ok(());
         }
-        if text.starts_with("/help") {
+        if command == "/help" {
             bot.send_message(
                 msg.chat.id,
                 "可用命令：/panel、/getid、/block <用户ID> [原因]、/unblock <用户ID>、/blacklist、/stats。",
@@ -1403,7 +1423,7 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
             .await?;
             return Ok(());
         }
-        if text.starts_with("/stats") {
+        if command == "/stats" {
             let (users, blocked) = database::counts(&state.db).await?;
             bot.send_message(
                 msg.chat.id,
@@ -1416,11 +1436,11 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
             .await?;
             return Ok(());
         }
-        if text.starts_with("/blacklist") {
+        if command == "/blacklist" {
             show_blacklist_page(bot, state, msg.chat.id, 1).await?;
             return Ok(());
         }
-        if text.starts_with("/block") {
+        if command == "/block" {
             let mut parts = text.split_whitespace();
             let _ = parts.next();
             let thread = msg.thread_id.map(|t| t.0.0 as i64);
@@ -1471,7 +1491,7 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
             .await?;
             return Ok(());
         }
-        if text.starts_with("/unblock") {
+        if command == "/unblock" {
             let id = text
                 .split_whitespace()
                 .nth(1)
@@ -1533,18 +1553,7 @@ async fn handle_admin_message(bot: &Bot, msg: &Message, state: &State, sender: i
         thread_id: thread,
         origin_side: "admin".into(),
     };
-    if let Err(error) = database::save_mappings(&state.db, std::slice::from_ref(&mapping)).await {
-        if matches!(
-            database::mappings_persisted(&state.db, std::slice::from_ref(&mapping)).await,
-            Ok(true)
-        ) {
-            tracing::warn!(%error, "mapping commit acknowledgement was lost; verified saved mapping");
-        } else {
-            let _ = bot.delete_message(target, copied).await;
-            return Err(error);
-        }
-    }
-    Ok(())
+    persist_copies(bot, state, &[mapping]).await
 }
 
 async fn wait_for_albums(state: &State, user_id: i64, side: &'static str) {
@@ -1751,49 +1760,28 @@ async fn relay_album(
         }
         return Ok(());
     }
-    let mappings = if side == "user" {
-        messages
-            .iter()
-            .zip(&copied)
-            .map(|(source, dest)| Mapping {
+    let mappings: Vec<_> = messages
+        .iter()
+        .zip(&copied)
+        .map(|(source, dest)| {
+            let (user_chat_id, user_message_id, admin_chat_id, admin_message_id) = if side == "user"
+            {
+                (source_chat.0, source.id.0, target.0, dest.0)
+            } else {
+                (target.0, dest.0, source_chat.0, source.id.0)
+            };
+            Mapping {
                 user_id,
-                user_chat_id: source_chat.0,
-                user_message_id: source.id.0,
-                admin_chat_id: target.0,
-                admin_message_id: dest.0,
+                user_chat_id,
+                user_message_id,
+                admin_chat_id,
+                admin_message_id,
                 thread_id: thread,
-                origin_side: "user".into(),
-            })
-            .collect::<Vec<_>>()
-    } else {
-        messages
-            .iter()
-            .zip(&copied)
-            .map(|(source, dest)| Mapping {
-                user_id,
-                user_chat_id: target.0,
-                user_message_id: dest.0,
-                admin_chat_id: source_chat.0,
-                admin_message_id: source.id.0,
-                thread_id: thread,
-                origin_side: "admin".into(),
-            })
-            .collect::<Vec<_>>()
-    };
-    if let Err(error) = database::save_mappings(&state.db, &mappings).await {
-        match database::mappings_persisted(&state.db, &mappings).await {
-            Ok(true) => {
-                tracing::warn!(%error, "album mapping commit acknowledgement was lost; verified saved mappings")
+                origin_side: side.into(),
             }
-            _ => {
-                tracing::error!(%error, "failed to persist album mappings; deleting the orphaned copies");
-                for id in copied {
-                    let _ = bot.delete_message(target, id).await;
-                }
-            }
-        }
-    }
-    Ok(())
+        })
+        .collect();
+    persist_copies(bot, state, &mappings).await
 }
 
 fn user_card_ban_button(user: i64, blocked: bool) -> InlineKeyboardButton {
@@ -1948,8 +1936,191 @@ pub async fn callback_handler(bot: Bot, q: CallbackQuery, state: State) -> Resul
 }
 
 #[cfg(test)]
+mod properties;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn pending_messages_keep_the_first_five_unique_ids_in_order(
+            ids in prop::collection::vec(1i32..100, 0..200),
+        ) {
+            let mut pending = PendingMessages { created_at: Instant::now(), messages: Vec::new(), overflow_notified: false };
+            let mut expected = std::collections::BTreeSet::new();
+            let mut notifications = 0;
+            for id in ids {
+                expected.insert(id);
+                let mut message = test_message();
+                message.id = MessageId(id);
+                notifications += usize::from(pending.extend([message]));
+                let actual: Vec<_> = pending.messages.iter().map(|message| message.id.0).collect();
+                prop_assert_eq!(actual, expected.iter().copied().take(5).collect::<Vec<_>>());
+                prop_assert_eq!(notifications, usize::from(expected.len() > 5));
+            }
+        }
+
+        #[test]
+        fn reply_fallback_preserves_destination_until_the_final_attempt(
+            message_id in 1i32..i32::MAX, text in ".{1,50}", position in any::<u32>(),
+        ) {
+            let quote: teloxide::types::TextQuote = serde_json::from_value(serde_json::json!({
+                "text": text, "position": position, "is_manual": true,
+                "entities": [{"type": "bold", "offset": 0, "length": text.encode_utf16().count()}]
+            })).unwrap();
+            let mut reply = ReplyParameters::new(MessageId(message_id)).allow_sending_without_reply();
+            add_quote(&mut reply, Some(&quote));
+            let attempts = reply_fallback_candidates(Some(reply.clone()));
+            prop_assert_eq!(attempts[0].as_ref(), Some(&reply));
+            let reduced = attempts[1].as_ref().unwrap();
+            prop_assert_eq!(reduced.message_id, MessageId(message_id));
+            prop_assert_eq!(reduced.allow_sending_without_reply, Some(true));
+            prop_assert!(reduced.quote.is_none() && reduced.quote_entities.is_none() && reduced.quote_position.is_none());
+            prop_assert!(attempts[2].is_none());
+        }
+
+        #[test]
+        fn moderation_buttons_encode_the_requested_state(user in 1i64..i64::MAX, blocked in any::<bool>()) {
+            let button = user_card_ban_button(user, blocked);
+            prop_assert_eq!(button.text, if blocked { "解封" } else { "封禁" });
+            let InlineKeyboardButtonKind::CallbackData(data) = button.kind else { unreachable!() };
+            prop_assert_eq!(user_card_ban_action(&data), Some((user, Some(!blocked))));
+        }
+
+        #[test]
+        fn media_group_rules_hold_for_arbitrary_combinations(kinds in prop::collection::vec(0u8..5, 0..15)) {
+            let media: Vec<_> = kinds.iter().map(|kind| {
+                let file = InputFile::file_id("fixture".into());
+                match kind {
+                    0 => InputMedia::Photo(InputMediaPhoto::new(file)),
+                    1 => InputMedia::Video(InputMediaVideo::new(file)),
+                    2 => InputMedia::Audio(InputMediaAudio::new(file)),
+                    3 => InputMedia::Document(InputMediaDocument::new(file)),
+                    _ => InputMedia::Animation(InputMediaAnimation::new(file)),
+                }
+            }).collect();
+            let categories: std::collections::HashSet<_> = kinds.iter().map(|kind| if *kind <= 1 { 0 } else { *kind }).collect();
+            let expected = (2..=10).contains(&kinds.len()) && categories.len() == 1 && !categories.contains(&4);
+            prop_assert_eq!(compatible_media_group(&media), expected);
+        }
+
+        #[test]
+        fn topic_error_detection_accepts_case_variants(
+            marker in prop::sample::select(vec!["topic_closed", "topic not found", "message thread is closed", "message thread not found"]),
+            uppercase in any::<bool>(),
+        ) {
+            let error = format!("Bad Request: {}", if uppercase { marker.to_uppercase() } else { marker.to_owned() });
+            prop_assert_eq!(is_closed_forum_topic_error(&error), marker.contains("closed"));
+            prop_assert_eq!(is_missing_forum_topic_error(&error), marker.contains("not found"));
+        }
+
+        #[test]
+        fn command_suffixes_are_not_moderation_commands(suffix in "[a-z]{1,20}") {
+            for command in ["/block", "/unblock", "/panel", "/blacklist", "/stats"] {
+                let mut message = test_message();
+                let MessageKind::Common(common) = &mut message.kind else { unreachable!() };
+                common.media_kind = MediaKind::Text(teloxide::types::MediaText {
+                    text: format!("{command}{suffix}"), entities: Vec::new(), link_preview_options: None,
+                });
+                prop_assert!(!is_admin_command(message_command(&message)));
+            }
+        }
+    }
+
+    pub(super) fn test_state() -> State {
+        let config = Config {
+            bot_token: "fixture".into(),
+            forum_group_id: -100,
+            admin_ids: vec![999],
+            database_path: String::new(),
+            verification_enabled: true,
+            verification_timeout: 300,
+            max_messages_per_minute: 30,
+            max_workers: 5,
+            queue_timeout_seconds: 30,
+            auto_unblock_enabled: true,
+        };
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .connect_lazy("sqlite::memory:")
+            .unwrap();
+        State::new(db, config, 9, None)
+    }
+
+    pub(super) fn test_message() -> Message {
+        serde_json::from_value(serde_json::json!({
+            "message_id": 1, "date": 1,
+            "chat": {"id": 1, "type": "private", "first_name": "Example"},
+            "from": {"id": 1, "is_bot": false, "first_name": "Example"},
+            "text": "pending"
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    #[ignore = "manual benchmark, run with --release --ignored --nocapture"]
+    async fn benchmark_pending_updates() {
+        let message = test_message();
+        let state = test_state();
+        for user in 1..=50_000 {
+            let now = Instant::now();
+            state.pending.lock().unwrap().insert(
+                user,
+                now,
+                PendingMessages {
+                    created_at: now,
+                    messages: vec![message.clone()],
+                    overflow_notified: false,
+                },
+            );
+            state
+                .verification_sent
+                .lock()
+                .unwrap()
+                .insert(user, now, ());
+        }
+        let bot = Bot::new("fixture");
+        let start = Instant::now();
+        for user in 1..=1000 {
+            hold_for_verification(&bot, &state, user, [message.clone()])
+                .await
+                .unwrap();
+        }
+        println!(
+            "pending/50000: {:.2} us/op (1000 updates)",
+            start.elapsed().as_secs_f64() * 1e6 / 1000.0
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_pending_messages_are_discarded_before_delivery() {
+        let state = test_state();
+        state.db.close().await;
+        let created_at = Instant::now() - Duration::from_secs(301);
+        state.pending.lock().unwrap().insert(
+            1,
+            created_at,
+            PendingMessages {
+                created_at,
+                messages: vec![test_message()],
+                overflow_notified: false,
+            },
+        );
+        let mut user = database::User {
+            user_id: 1,
+            first_name: "Example".into(),
+            username: None,
+            last_name: None,
+            is_verified: true,
+            thread_id: Some(100),
+        };
+        let result = forward_pending_messages(&Bot::new("fixture"), &state, &mut user).await;
+        assert!(
+            matches!(result, Ok(Some(0))),
+            "expired messages reached the delivery path: {result:?}"
+        );
+    }
 
     #[test]
     fn recognizes_forum_topic_errors_without_matching_unrelated_errors() {

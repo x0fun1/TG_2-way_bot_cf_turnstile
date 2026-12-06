@@ -25,4 +25,5 @@ codegen-units = 1
 strip = true
 
 [dev-dependencies]
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 tempfile = "3"

@@ -80,7 +80,40 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::{RateLimitDecision, RateLimiter};
+    use proptest::prelude::*;
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    proptest! {
+        #[test]
+        fn arbitrary_traffic_matches_sliding_window_model(
+            maximum in 1usize..40, window in 1u64..120,
+            traffic in prop::collection::vec((0i64..12, 0u64..20, any::<bool>()), 1..300),
+        ) {
+            let start = Instant::now();
+            let mut now = 0;
+            let mut limiter = RateLimiter::new(maximum, Duration::from_secs(window));
+            let mut model: HashMap<i64, (Vec<u64>, bool)> = HashMap::new();
+            for (user, elapsed, clear) in traffic {
+                now += elapsed;
+                if clear { limiter.clear_user(user); model.remove(&user); }
+                let (timestamps, warned) = model.entry(user).or_default();
+                timestamps.retain(|timestamp| now - timestamp < window);
+                let expected = if timestamps.len() < maximum {
+                    timestamps.push(now);
+                    *warned = false;
+                    RateLimitDecision::Allowed
+                } else if *warned {
+                    RateLimitDecision::Ban
+                } else {
+                    *warned = true;
+                    RateLimitDecision::Warning
+                };
+                prop_assert_eq!(limiter.check_user_rate_limit(user, start + Duration::from_secs(now)), expected);
+                prop_assert!(limiter.users[&user].message_times.len() <= maximum);
+            }
+        }
+    }
 
     #[test]
     fn warns_then_bans_after_the_user_ignores_the_warning() {

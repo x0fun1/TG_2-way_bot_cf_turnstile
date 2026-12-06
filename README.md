@@ -28,6 +28,8 @@ docker compose up -d --no-build
 
 Compose 使用 `x0fun1/tg-2way-bot:latest`。SQLite 数据库默认保存在 `./data/bot.db`，升级时沿用原部署目录里的 `./data`。修改 `.env` 后再次运行 `docker compose up -d --no-build`，让容器重新加载配置。需要用当前检出的 Rust 源码构建时，运行 `docker compose up -d --build`。
 
+数据库使用 SQLite WAL 模式。备份时先停止机器人并复制整个 `data` 目录，或使用 SQLite 在线备份接口。运行中的最新提交可能仍位于 `bot.db-wal` 文件中。
+
 镜像更新使用上面的 `pull` 和 `up` 命令，也可以用 [Watchtower 模板](watchtower/README.md) 定期拉取。
 
 ## 配置 Cloudflare Turnstile
@@ -108,6 +110,8 @@ curl -I https://verify.example.com/verify/style.css
 ```bash
 cargo test --manifest-path rust-core/Cargo.toml --locked
 ```
+
+测试包含验证与封禁状态机、消息映射事务、暂存过期、限流和转发回归。组件性能实测、历史缺陷覆盖及不变量的论证边界见 [验证报告](docs/verification.md)。
 
 GitHub 的 **Actions → Docker Image CI → Run workflow** 可手动运行 Rust 检查、镜像构建和容器测试。选择 `main` 并勾选 `publish` 可发起发布，工作流也配置了 `main` 推送触发。发布任务构建 `linux/amd64` 和 `linux/arm64` 镜像，并推送到 `x0fun1/tg-2way-bot:latest`。 [工作流配置](.github/workflows/docker-publish.yml)
 

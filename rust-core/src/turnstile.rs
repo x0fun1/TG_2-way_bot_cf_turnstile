@@ -213,6 +213,15 @@ struct SiteverifyResult {
     errors: Vec<String>,
 }
 
+impl SiteverifyResult {
+    fn accepts(&self, hostname: &str, code: &str) -> bool {
+        self.success
+            && self.hostname.as_deref() == Some(hostname)
+            && self.action.as_deref() == Some(ACTION)
+            && self.cdata.as_deref() == Some(code)
+    }
+}
+
 async fn submit_token(
     State(web): State<Arc<Web>>,
     Path(code): Path<String>,
@@ -258,11 +267,7 @@ async fn submit_token(
         tracing::warn!(errors = ?result.errors, "Turnstile Siteverify is unavailable");
         return provider_unavailable(&code);
     }
-    if !result.success
-        || result.hostname.as_deref() != Some(&web.hostname)
-        || result.action.as_deref() != Some(ACTION)
-        || result.cdata.as_deref() != Some(code.as_str())
-    {
+    if !result.accepts(&web.hostname, &code) {
         return retry(StatusCode::BAD_REQUEST, "验证未通过，请重试。", &code);
     }
     match database::mark_browser_verified(&web.db, &code).await {
@@ -306,6 +311,64 @@ fn database_unavailable(code: &str, error: anyhow::Error) -> Response {
 mod tests {
     use super::*;
     use crate::database::VerificationPurpose;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn only_session_bound_success_is_accepted(
+            success in any::<bool>(),
+            host in prop::option::of(prop_oneof![Just("verify.example.test".to_owned()), "[a-z.]{0,40}"]),
+            action in prop::option::of(prop_oneof![Just(ACTION.to_owned()), "[a-z_]{0,25}"]),
+            data in prop::option::of(prop_oneof![Just("0123456789abcdef0123456789abcdef".to_owned()), "[a-f0-9]{0,40}"]),
+        ) {
+            let code = "0123456789abcdef0123456789abcdef";
+            let response = SiteverifyResult {
+                success,
+                hostname: host.clone(),
+                action: action.clone(),
+                cdata: data.clone(),
+                errors: Vec::new(),
+            };
+            let expected = success
+                && host.as_deref() == Some("verify.example.test")
+                && action.as_deref() == Some(ACTION)
+                && data.as_deref() == Some(code);
+            prop_assert_eq!(response.accepts("verify.example.test", code), expected);
+        }
+
+        #[test]
+        fn session_codes_are_exactly_32_ascii_hex_bytes(
+            code in prop_oneof!["[a-fA-F0-9]{32}", ".{0,50}"],
+        ) {
+            let expected = code.len() == 32
+                && code.chars().all(|character| "0123456789abcdefABCDEF".contains(character));
+            prop_assert_eq!(valid_code(&code), expected);
+        }
+    }
+
+    #[test]
+    fn all_provider_binding_combinations() {
+        for mask in 0..16 {
+            let response = SiteverifyResult {
+                success: mask & 1 != 0,
+                hostname: Some(
+                    if mask & 2 != 0 {
+                        "verify.example.test"
+                    } else {
+                        "other.test"
+                    }
+                    .into(),
+                ),
+                action: Some(if mask & 4 != 0 { ACTION } else { "other" }.into()),
+                cdata: Some(if mask & 8 != 0 { "session" } else { "other" }.into()),
+                errors: Vec::new(),
+            };
+            assert_eq!(
+                response.accepts("verify.example.test", "session"),
+                mask == 15
+            );
+        }
+    }
 
     #[tokio::test]
     async fn verifies_provider_response_before_accepting_telegram_confirmation() {
